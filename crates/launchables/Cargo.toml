@@ -1,0 +1,29 @@
+[package]
+name = "sauron-launchables"
+version = "0.1.0"
+edition = "2024"
+description = "Raycast-compatible Script Commands and installed-game discovery for the Sauron launcher (Windows)."
+license = "MIT"
+publish = false
+
+[dependencies]
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dependencies.windows]
+version = "0.62"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+]
+
+# Tests only: find (and clean up) grandchild processes started by test scripts.
+[dev-dependencies.windows]
+version = "0.62"
+features = ["Win32_System_Diagnostics_ToolHelp"]

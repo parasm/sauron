@@ -1,0 +1,18 @@
+[package]
+name = "sauron-ai"
+version = "0.1.0"
+edition = "2024"
+description = "Bring-your-own-key AI for Sauron: providers, streaming, chats and AI commands."
+license = "MIT"
+publish = false
+
+[dependencies]
+# Blocking HTTP with rustls; 3.6+ for Agent::shutdown (prompt cancel of in-flight streams).
+ureq = "3.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+log = "0.4"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.62"
+features = ["Win32_Foundation", "Win32_Security_Credentials"]

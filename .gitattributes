@@ -1,0 +1,6 @@
+# Sources are LF in the repo and in checkouts; images are binary.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.jpg binary
+*.png binary
+*.ico binary

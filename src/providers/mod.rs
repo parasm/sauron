@@ -1,0 +1,9 @@
+pub mod apps;
+pub mod calc;
+pub mod system;
+pub mod ai_commands;
+pub mod automations;
+pub mod gaming;
+pub mod launchables;
+pub mod web;
+pub mod windows;
