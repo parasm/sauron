@@ -148,16 +148,21 @@ pub(crate) fn fresh_path() -> OsString {
 /// Joins `;`-separated lists, dropping empty and duplicate entries (case-insensitive,
 /// ignoring trailing backslashes) while keeping the first occurrence's order.
 pub(crate) fn merge_path_lists(lists: &[&str]) -> String {
-    let mut seen = std::collections::HashSet::new();
-    let mut out: Vec<&str> = Vec::new();
-    for list in lists {
-        for entry in list.split(';').map(str::trim).filter(|e| !e.is_empty()) {
-            if seen.insert(entry.trim_end_matches('\\').to_lowercase()) {
-                out.push(entry);
-            }
-        }
-    }
-    out.join(";")
+    crate::util::merge_lists(lists, ';', |entry| entry.trim_end_matches('\\').to_lowercase())
+}
+
+/// macOS has to ask the user's shell for its `PATH`, which takes a moment. The registry
+/// answers at once, so there is nothing to wait for here.
+pub(crate) fn settle_path() {}
+
+/// Nothing to add: Windows programs don't depend on a locale variable for their output.
+pub(crate) fn prepare_environment(_command: &mut std::process::Command) {}
+
+/// A directory entry's metadata, or `None` when it is hidden or can't be read.
+pub(crate) fn visible_metadata(entry: &std::fs::DirEntry) -> Option<std::fs::Metadata> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    entry.metadata().ok().filter(|meta| meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN == 0)
 }
 
 #[cfg(test)]

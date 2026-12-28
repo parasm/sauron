@@ -4,12 +4,18 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(windows)]
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
-use super::{Game, Launcher, LauncherReport};
+#[cfg(windows)]
+use super::LauncherReport;
+use super::{Game, Launcher};
+#[cfg(windows)]
 use crate::win::{reg_string, reg_subkeys};
 
+#[cfg(windows)]
 const INSTALLS: &str = r"SOFTWARE\WOW6432Node\Ubisoft\Launcher\Installs";
+#[cfg(windows)]
 const UNINSTALL_KEYS: &[&str] =
     &[r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall", r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"];
 
@@ -22,6 +28,7 @@ pub(crate) struct Entry {
     pub display_icon: Option<String>,
 }
 
+#[cfg(windows)]
 pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
     let ids = reg_subkeys(HKEY_LOCAL_MACHINE, INSTALLS);
     if ids.is_empty() {
@@ -106,6 +113,8 @@ mod tests {
         assert_eq!(g.icon, g.exe);
     }
 
+    // Takes the last part of a Windows path, which only Windows knows how to split.
+    #[cfg(windows)]
     #[test]
     fn falls_back_to_folder_name_and_skips_junk() {
         let e = Entry { id: "42".into(), install_dir: r"C:\Games\Rayman Legends\".into(), display_name: None, display_icon: None };
@@ -118,6 +127,7 @@ mod tests {
         assert_eq!(icon_not_exe.to_game().unwrap().exe, None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn registry_probe_is_read_only_and_tolerant() {
         let mut report = LauncherReport::new(Launcher::Ubisoft);

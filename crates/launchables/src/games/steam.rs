@@ -2,11 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-
 use super::vdf;
 use super::{Game, Launcher, LauncherReport};
-use crate::win::reg_string;
+use crate::util::native_path;
 
 /// `StateFlags` bit meaning "fully installed".
 const STATE_FULLY_INSTALLED: u32 = 4;
@@ -27,20 +25,38 @@ const DENYLIST_PREFIX: &[&str] = &["proton ", "steam linux runtime", "steamworks
 const DENYLIST_SUFFIX: &[&str] = &[" redistributables", " redistributable", " dedicated server", " sdk", " soundtrack", " - soundtrack"];
 
 /// The Steam install folder (`HKCU\Software\Valve\Steam\SteamPath`, then HKLM).
+#[cfg(windows)]
 pub(crate) fn steam_path() -> Option<PathBuf> {
+    use crate::win::reg_string;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
     reg_string(HKEY_CURRENT_USER, r"Software\Valve\Steam", "SteamPath")
         .or_else(|| reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath"))
         .or_else(|| reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\Valve\Steam", "InstallPath"))
-        .map(|p| PathBuf::from(p.replace('/', "\\")))
+        .map(|p| native_path(&p))
         .filter(|p| p.is_dir())
 }
 
-pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
+/// The folder with Steam's data and its first library. The app itself is elsewhere.
+#[cfg(target_os = "macos")]
+pub(crate) fn steam_path() -> Option<PathBuf> {
+    super::mac::support_dir().map(|dir| dir.join("Steam")).filter(|p| p.is_dir())
+}
+
+pub(crate) fn discover(report: &mut LauncherReport, all_disks: bool) -> Vec<Game> {
     let Some(steam) = steam_path() else { return Vec::new() };
     report.installed = true;
+    discover_in(&steam, report, all_disks)
+}
+
+/// The games in all libraries of the Steam installation at `steam`.
+fn discover_in(steam: &Path, report: &mut LauncherReport, all_disks: bool) -> Vec<Game> {
     let mut games = Vec::new();
-    for library in libraries(&steam, report) {
+    for library in libraries(steam, report) {
         let steamapps = library.join("steamapps");
+        if !super::may_open(&steamapps, all_disks) {
+            log::info!("Steam: not looking into a library on another disk");
+            continue;
+        }
         let entries = match std::fs::read_dir(&steamapps) {
             Ok(entries) => entries,
             Err(e) => {
@@ -63,7 +79,7 @@ pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
                 }
             };
             match parse_manifest(&text) {
-                Ok(manifest) => match manifest.to_game(&steam, &steamapps) {
+                Ok(manifest) => match manifest.to_game(steam, &steamapps) {
                     Some(game) => games.push(game),
                     None => report.skipped += 1,
                 },
@@ -116,7 +132,7 @@ pub(crate) fn parse_library_folders(text: &str) -> Result<Vec<PathBuf>, vdf::Vdf
             vdf::Value::Obj(_) => value.str_of("path"),
         };
         if let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) {
-            paths.push(PathBuf::from(p.replace('/', "\\")));
+            paths.push(native_path(p));
         }
     }
     Ok(paths)
@@ -141,14 +157,19 @@ impl Manifest {
             return None;
         }
         let install_dir = (!self.installdir.is_empty()).then(|| steamapps.join("common").join(&self.installdir));
+        // The manifest doesn't say what Steam starts, but on a Mac the game is an app.
+        #[cfg(target_os = "macos")]
+        let exe = install_dir.as_deref().and_then(|dir| super::mac::find_app(dir, &self.name));
+        #[cfg(windows)]
+        let exe: Option<PathBuf> = None;
         Some(Game {
             id: format!("steam:{}", self.appid),
             name: self.name.clone(),
             launcher: Launcher::Steam,
             launch: format!("steam://rungameid/{}", self.appid),
             install_dir,
-            exe: None,
-            icon: icon_for(steam, self.appid),
+            icon: exe.clone().or_else(|| icon_for(steam, self.appid)),
+            exe,
         })
     }
 }
@@ -201,6 +222,7 @@ pub(crate) fn icon_for(steam: &Path, appid: u32) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::TempDir;
 
     const NEW_LIBRARIES: &str = r#""libraryfolders"
 {
@@ -260,7 +282,8 @@ mod tests {
         let new = parse_library_folders(NEW_LIBRARIES).unwrap();
         assert_eq!(new, vec![PathBuf::from(r"C:\Program Files (x86)\Steam"), PathBuf::from(r"D:\SteamLibrary")]);
         let old = parse_library_folders(OLD_LIBRARIES).unwrap();
-        assert_eq!(old, vec![PathBuf::from(r"D:\Games\Steam"), PathBuf::from(r"E:\More")]);
+        let forward_slashes = if cfg!(windows) { r"E:\More" } else { "E:/More" };
+        assert_eq!(old, vec![PathBuf::from(r"D:\Games\Steam"), PathBuf::from(forward_slashes)]);
         assert!(parse_library_folders("\"libraryfolders\" {").is_err());
         assert_eq!(parse_library_folders("\"libraryfolders\" { }").unwrap(), Vec::<PathBuf>::new());
     }
@@ -270,11 +293,12 @@ mod tests {
         let m = parse_manifest(MANIFEST).unwrap();
         assert_eq!(m, Manifest { appid: 570, name: "Dota 2".into(), installdir: "dota 2 beta".into(), state_flags: 4 });
         assert!(m.is_installed());
-        let game = m.to_game(Path::new(r"C:\Steam"), Path::new(r"D:\Lib\steamapps")).unwrap();
+        let steamapps = Path::new(r"D:\Lib\steamapps");
+        let game = m.to_game(Path::new(r"C:\Steam"), steamapps).unwrap();
         assert_eq!(game.id, "steam:570");
         assert_eq!(game.launch, "steam://rungameid/570");
         assert_eq!(game.launcher, Launcher::Steam);
-        assert_eq!(game.install_dir, Some(PathBuf::from(r"D:\Lib\steamapps\common\dota 2 beta")));
+        assert_eq!(game.install_dir, Some(steamapps.join("common").join("dota 2 beta")));
         assert_eq!(game.exe, None);
         assert_eq!(game.icon, None, "no cache dir in the test path");
 
@@ -313,17 +337,79 @@ mod tests {
 
     #[test]
     fn icon_lookup_layouts() {
-        let dir = std::env::temp_dir().join(format!("sauron-launchables-{}-steamicons", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let cache = dir.join("appcache").join("librarycache");
-        std::fs::create_dir_all(cache.join("20")).unwrap();
-        std::fs::write(cache.join("10_icon.jpg"), b"x").unwrap();
-        std::fs::write(cache.join("20").join("header.jpg"), b"x").unwrap();
-        std::fs::write(cache.join("20").join("0123456789abcdef0123456789abcdef01234567.jpg"), b"x").unwrap();
-        std::fs::write(cache.join("20").join("library_600x900.jpg"), b"x").unwrap();
-        assert_eq!(icon_for(&dir, 10), Some(cache.join("10_icon.jpg")));
-        assert_eq!(icon_for(&dir, 20), Some(cache.join("20").join("0123456789abcdef0123456789abcdef01234567.jpg")));
-        assert_eq!(icon_for(&dir, 30), None);
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = TempDir::new("steamicons");
+        let cache = dir.path().join("appcache").join("librarycache");
+        let hashed = "20/0123456789abcdef0123456789abcdef01234567.jpg";
+        for file in ["10_icon.jpg", "20/header.jpg", hashed, "20/library_600x900.jpg"] {
+            dir.write(&format!("appcache/librarycache/{file}"), b"x");
+        }
+        assert_eq!(icon_for(dir.path(), 10), Some(cache.join("10_icon.jpg")));
+        assert_eq!(icon_for(dir.path(), 20), Some(cache.join("20").join("0123456789abcdef0123456789abcdef01234567.jpg")));
+        assert_eq!(icon_for(dir.path(), 30), None);
+    }
+
+    fn manifest(appid: u32, name: &str, installdir: &str, flags: u32) -> String {
+        format!(
+            "\"AppState\"\n{{\n\t\"appid\"\t\t\"{appid}\"\n\t\"name\"\t\t\"{name}\"\n\t\"StateFlags\"\t\t\"{flags}\"\n\t\"installdir\"\t\t\"{installdir}\"\n}}\n"
+        )
+    }
+
+    #[test]
+    fn discovers_games_in_every_library() {
+        let dir = TempDir::new("steam");
+        let steam = dir.path().join("Steam");
+        let second = dir.path().join("Second Library");
+        let escaped = |path: &Path| path.to_string_lossy().replace('\\', "\\\\");
+        // As Steam writes it: the first library is the Steam folder itself. One disk is not connected.
+        dir.write(
+            "Steam/steamapps/libraryfolders.vdf",
+            format!(
+                "\"libraryfolders\"\n{{\n\"0\" {{ \"path\" \"{}\" }}\n\"1\" {{ \"path\" \"{}\" }}\n\"2\" {{ \"path\" \"{}\" }}\n}}\n",
+                escaped(&steam),
+                escaped(&second),
+                escaped(&dir.path().join("not connected"))
+            ),
+        );
+        dir.write("Steam/steamapps/appmanifest_10.acf", manifest(10, "Hollow Knight", "Hollow Knight", 4));
+        dir.write("Steam/steamapps/appmanifest_228980.acf", manifest(228_980, "Steamworks Common Redistributables", "Steamworks Shared", 4));
+        dir.write("Steam/steamapps/appmanifest_11.acf", manifest(11, "Still Downloading", "x", 1026));
+        dir.write("Steam/steamapps/appmanifest_12.acf", "\"AppState\" {");
+        dir.write("Steam/steamapps/notes.txt", "ignored");
+        dir.write("Steam/appcache/librarycache/10_icon.jpg", b"x");
+        dir.write("Second Library/steamapps/appmanifest_20.acf", manifest(20, "Portal", "Portal", 4));
+        dir.write("Second Library/steamapps/common/Portal/Portal.app/Contents/Info.plist", b"x");
+
+        let mut report = LauncherReport::new(Launcher::Steam);
+        let mut games = discover_in(&steam, &mut report, true);
+        games.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(games.iter().map(|g| (g.id.as_str(), g.name.as_str())).collect::<Vec<_>>(), [
+            ("steam:10", "Hollow Knight"),
+            ("steam:20", "Portal")
+        ]);
+        assert_eq!(report.skipped, 2);
+        assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("appmanifest_12.acf"), "{:?}", report.warnings);
+
+        let (knight, portal) = (&games[0], &games[1]);
+        assert_eq!(knight.install_dir, Some(steam.join("steamapps").join("common").join("Hollow Knight")));
+        assert_eq!(knight.icon, Some(steam.join("appcache").join("librarycache").join("10_icon.jpg")));
+        assert_eq!(knight.exe, None, "nothing on the disk");
+        // On a Mac the game's app is found, and its icon is the better one.
+        let app = second.join("steamapps").join("common").join("Portal").join("Portal.app");
+        assert_eq!(portal.exe, cfg!(target_os = "macos").then(|| app.clone()));
+        assert_eq!(portal.icon, portal.exe);
+        assert_eq!(portal.launch, "steam://rungameid/20");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_libraries() {
+        let text = "\"libraryfolders\" {\n\"0\" { \"path\" \"/Users/frodo/Library/Application Support/Steam\" }\n\"1\" { \"path\" \"/Volumes/Games/SteamLibrary\" } }";
+        assert_eq!(parse_library_folders(text).unwrap(), [
+            PathBuf::from("/Users/frodo/Library/Application Support/Steam"),
+            PathBuf::from("/Volumes/Games/SteamLibrary")
+        ]);
+        assert!(same_path(Path::new("/Volumes/Games/"), Path::new("/volumes/games")));
+        assert!(!same_path(Path::new("/Volumes/Games"), Path::new("/Volumes/Games2")));
     }
 }

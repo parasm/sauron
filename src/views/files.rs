@@ -4,10 +4,12 @@
 use std::collections::HashMap;
 
 use egui::{TextureHandle, TextureOptions};
+#[cfg(target_os = "macos")]
+use sauron_files::LockReason;
 use sauron_files::{FileHit, FileIndex};
 
-use super::{Detail, DetailBody, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, ago, tile};
-use crate::platform::{icons::IconWorker, shell};
+use super::{Detail, DetailBody, Notice, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, ago, tile};
+use crate::platform::{icons::IconWorker, shell, wording};
 use crate::theme::{Palette, lerp};
 
 pub struct FilesView {
@@ -18,11 +20,31 @@ pub struct FilesView {
     icons: IconWorker,
     textures: HashMap<String, TextureHandle>,
     palette: Palette,
+    /// The user has said whether to search the folders macOS guards.
+    #[cfg(target_os = "macos")]
+    guarded_decided: bool,
 }
 
 impl FilesView {
     pub fn new(index: FileIndex, ctx: &egui::Context, palette: Palette) -> Self {
-        Self { index, hits: Vec::new(), rows: Vec::new(), seen: None, icons: IconWorker::spawn(ctx.clone()), textures: HashMap::new(), palette }
+        Self {
+            index,
+            hits: Vec::new(),
+            rows: Vec::new(),
+            seen: None,
+            icons: IconWorker::spawn(ctx.clone()),
+            textures: HashMap::new(),
+            palette,
+            #[cfg(target_os = "macos")]
+            guarded_decided: false,
+        }
+    }
+
+    /// Whether the user has already said yes or no to searching the folders macOS guards.
+    #[cfg(target_os = "macos")]
+    pub fn guarded_decided(mut self, decided: bool) -> Self {
+        self.guarded_decided = decided;
+        self
     }
 
     fn rebuild(&mut self, query: &str) {
@@ -61,6 +83,32 @@ impl FilesView {
         self.rows = rows;
     }
 
+    /// For "no matches": the folders macOS keeps Sauron out of, if any.
+    #[cfg(target_os = "macos")]
+    fn locked_out(&self) -> String {
+        let denied: Vec<String> = self
+            .index
+            .status()
+            .locked
+            .iter()
+            .filter(|l| l.reason == LockReason::Denied)
+            .filter_map(|l| l.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect();
+        if denied.is_empty() {
+            return String::new();
+        }
+        format!(
+            "\nmacOS keeps Sauron out of {}. Change that in System Settings → Privacy & Security → Files & Folders.",
+            denied.join(", ")
+        )
+    }
+
+    #[cfg(windows)]
+    fn locked_out(&self) -> String {
+        String::new()
+    }
+
     fn hit(&self, index: usize) -> Option<&FileHit> {
         self.hits.get(index)
     }
@@ -75,16 +123,6 @@ pub fn human_size(bytes: u64) -> String {
         i += 1;
     }
     if i == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[i]) }
-}
-
-/// Opens Windows Terminal (or cmd) in `dir`.
-pub fn open_terminal(dir: &std::path::Path) {
-    let wt = std::env::var_os("LOCALAPPDATA").map(|l| std::path::PathBuf::from(l).join("Microsoft\\WindowsApps\\wt.exe"));
-    let dir_s = dir.to_string_lossy().to_string();
-    match wt.filter(|p| p.exists()) {
-        Some(_) => shell::execute("open", "wt.exe".into(), Some(format!("-d \"{dir_s}\"")), std::time::Duration::ZERO),
-        None => shell::execute("open", "cmd.exe".into(), Some(format!("/K cd /d \"{dir_s}\"")), std::time::Duration::ZERO),
-    }
 }
 
 impl View for FilesView {
@@ -138,13 +176,34 @@ impl View for FilesView {
     fn actions(&self, index: usize) -> Vec<ViewAction> {
         match self.hit(index) {
             Some(h) => {
-                let mut v = vec![ViewAction::new("Open"), ViewAction::new("Show in Explorer"), ViewAction::new("Copy Path")];
+                let mut v = vec![ViewAction::new("Open"), ViewAction::new(wording::REVEAL), ViewAction::new("Copy Path")];
                 v.push(ViewAction::new(if h.is_dir { "Open in Terminal" } else { "Open Terminal Here" }));
                 v.push(ViewAction::new("Copy Name"));
                 v
             }
             None => Vec::new(),
         }
+    }
+
+    /// Folders macOS guards aren't searched until the user agrees to being asked about them.
+    #[cfg(target_os = "macos")]
+    fn notice(&self) -> Option<Notice> {
+        let undecided = !self.guarded_decided && self.index.status().locked.iter().any(|l| l.reason == LockReason::NotAsked);
+        undecided.then(|| Notice {
+            text: "Desktop, Documents, Downloads and iCloud Drive aren't searched yet. macOS will ask you once for each of them.".into(),
+            buttons: vec!["Leave them out", "Search them too"],
+        })
+    }
+
+    #[cfg(windows)]
+    fn notice(&self) -> Option<Notice> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn notice_clicked(&mut self, button: usize) -> Outcome {
+        self.guarded_decided = true;
+        Outcome::App(super::AppCmd::ProtectedFolders(button == 1))
     }
 
     fn run(&mut self, _ctx: &ViewCtx, index: usize, action: usize) -> Outcome {
@@ -162,7 +221,7 @@ impl View for FilesView {
             2 => copy(path, "Path copied"),
             3 => {
                 let dir = if h.is_dir { h.path.clone() } else { h.path.parent().map(|p| p.to_path_buf()).unwrap_or(h.path.clone()) };
-                open_terminal(&dir);
+                shell::open_terminal(&dir);
                 Outcome::Hide
             }
             _ => copy(h.name.clone(), "Name copied"),
@@ -176,7 +235,7 @@ impl View for FilesView {
         } else if self.seen.as_ref().is_some_and(|(_, q)| q.trim().is_empty()) {
             "No recent files yet. Type to search by name.".into()
         } else {
-            format!("No matches among {} indexed files", st.entries)
+            format!("No matches among {} indexed files{}", st.entries, self.locked_out())
         }
     }
 }

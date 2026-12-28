@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use crate::config::{Config, Quicklink};
+use crate::platform::wording::{self, per_os};
 use crate::search::{Action, ActionEntry, Icon, Item, Kind, Tone};
 
 /// Percent-encodes everything except RFC 3986 unreserved characters.
@@ -136,17 +137,31 @@ fn looks_like_domain(s: &str) -> bool {
         && labels.last().is_some_and(|tld| (2..=24).contains(&tld.len()) && tld.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-/// Recognises existing paths: `C:\…`, `\\server\share`, `~\…`, `%APPDATA%\…`.
+/// Recognises existing paths: `C:\…`, `\\server\share`, `~\…`, `%APPDATA%\…` on Windows;
+/// `/…`, `~/…` and `$HOME/…` on macOS.
 pub fn path_item(query: &str) -> Option<Item> {
     let q = query.trim().trim_matches('"');
-    let looks_like_path = q.starts_with("\\\\")
-        || q.starts_with('~')
-        || q.starts_with('%')
-        || (q.len() >= 2 && q.as_bytes()[1] == b':' && q.as_bytes()[0].is_ascii_alphabetic());
+    let looks_like_path = per_os!(
+        win: q.starts_with("\\\\")
+            || q.starts_with('~')
+            || q.starts_with('%')
+            || (q.len() >= 2 && q.as_bytes()[1] == b':' && q.as_bytes()[0].is_ascii_alphabetic()),
+        mac: q.starts_with('/') || q.starts_with('~') || q.starts_with('$'),
+    );
     if !looks_like_path {
         return None;
     }
     let expanded = expand(q);
+    // Looking at a path on a server signs in there with the user's account, and the text may come
+    // from a link on a web page. So nothing happens before Enter.
+    if cfg!(windows) && is_network_path(&expanded) {
+        return Some(
+            Item::new("dyn:path", expanded.clone(), Kind::Path, Icon::Glyph("📁", Tone::Ember))
+                .subtitle("On the network")
+                .action(ActionEntry::new("Open", Action::Open(expanded.clone())))
+                .action(ActionEntry::new("Copy Path", Action::Copy(expanded))),
+        );
+    }
     let path = Path::new(&expanded);
     if !path.exists() {
         return None;
@@ -156,16 +171,57 @@ pub fn path_item(query: &str) -> Option<Item> {
         Item::new("dyn:path", expanded.clone(), Kind::Path, Icon::Glyph(if is_dir { "📁" } else { "📄" }, Tone::Ember))
             .subtitle(if is_dir { "Folder" } else { "File" })
             .action(ActionEntry::new("Open", Action::Open(expanded.clone())))
-            .action(ActionEntry::new("Show in Explorer", Action::Reveal(expanded.clone())))
+            .action(ActionEntry::new(wording::REVEAL, Action::Reveal(expanded.clone())))
             .action(ActionEntry::new("Copy Path", Action::Copy(expanded))),
     )
 }
 
-/// Expands `~` and `%VAR%` in a path string.
+/// Whether Windows may have to ask another computer about this path: `\\server\share`, also
+/// with forward slashes and in the `\\?\UNC\` form.
+fn is_network_path(path: &str) -> bool {
+    path.starts_with(['/', '\\']) && path[1..].starts_with(['/', '\\'])
+}
+
+/// Expands `~` and `%VAR%` (`$VAR` on macOS) in a path string.
 pub fn expand_env(q: &str) -> String {
     expand(q)
 }
 
+/// `~`, `$VAR` and `${VAR}`; unknown variables stay as typed.
+#[cfg(target_os = "macos")]
+fn expand(q: &str) -> String {
+    let mut s = q.to_owned();
+    if let Some(rest) = s.strip_prefix('~')
+        && (rest.is_empty() || rest.starts_with('/'))
+    {
+        s = format!("{}{rest}", std::env::var("HOME").unwrap_or_default());
+    }
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let (name, end) = match after.strip_prefix('{') {
+            Some(inner) => match inner.find('}') {
+                Some(j) => (&inner[..j], j + 2),
+                None => ("", 0),
+            },
+            None => {
+                let j = after.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(after.len());
+                (&after[..j], j)
+            }
+        };
+        match std::env::var(name).ok().filter(|_| !name.is_empty()) {
+            Some(v) => out.push_str(&v),
+            None => out.push_str(&rest[i..i + 1 + end]),
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
 fn expand(q: &str) -> String {
     let mut s = q.to_owned();
     if let Some(rest) = s.strip_prefix('~') {
@@ -212,6 +268,16 @@ mod tests {
     }
 
     #[test]
+    fn network_paths() {
+        for path in [r"\\server\share", "//server/share", r"\/server", r"\\?\UNC\server\share"] {
+            assert!(is_network_path(path), "{path}");
+        }
+        for path in ["", "/", r"C:\Users", "/Users/me", "~"] {
+            assert!(!is_network_path(path), "{path}");
+        }
+    }
+
+    #[test]
     fn detects_urls_not_numbers() {
         assert!(url_item("github.com").is_some());
         assert!(url_item("https://example.org/x").is_some());
@@ -236,6 +302,22 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    fn expands_paths() {
+        let home = std::env::var("HOME").unwrap();
+        assert_eq!(expand("~"), home);
+        assert_eq!(expand("~/Music"), format!("{home}/Music"));
+        assert_eq!(expand("~other/x"), "~other/x");
+        assert_eq!(expand("$HOME/a b"), format!("{home}/a b"));
+        assert_eq!(expand("${HOME}/x"), format!("{home}/x"));
+        assert_eq!(expand("/tmp/$SAURON_NOT_SET/$"), "/tmp/$SAURON_NOT_SET/$");
+        assert_eq!(expand("/tmp/${oops"), "/tmp/${oops");
+        assert!(path_item("/System/Library").is_some());
+        assert!(path_item("/no/such/path").is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn expands_env_vars() {
         let windir = std::env::var("WINDIR").unwrap();
         assert_eq!(expand("%WINDIR%\\System32"), format!("{windir}\\System32"));

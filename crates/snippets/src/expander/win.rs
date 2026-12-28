@@ -31,14 +31,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK,
-    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, SetWindowsHookExW,
-    TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
+    KBDLLHOOKSTRUCT, LLKHF_ALTDOWN, LLKHF_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_XBUTTONDOWN,
 };
 use windows::core::{PWSTR, w};
 
-use super::matcher::{Delimiter, Input, Matcher};
-use super::{Job, Shared};
+use super::delivery::{InjectOptions, InsertMethod, use_unicode};
+use super::matcher::{Delimiter, Input};
+use super::tracker::{Foreground, Tracker};
+use super::{ExpanderError, Job, Shared, SkipReason};
 use crate::placeholders::Rendered;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -49,21 +51,6 @@ const TOUNICODE_NO_STATE_CHANGE: u32 = 0x4;
 // ---------------------------------------------------------------------------------------------
 // Foreground window / process queries
 // ---------------------------------------------------------------------------------------------
-
-/// What we know about the foreground window.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Foreground {
-    /// The window handle as an integer (0 when there is none).
-    pub hwnd: isize,
-    /// Owning process id.
-    pub pid: u32,
-    /// Owning thread id (for the keyboard layout).
-    pub thread_id: u32,
-    /// Executable file name, e.g. `notepad.exe`; empty if it could not be read.
-    pub exe: String,
-    /// Whether the process runs elevated; `None` if that could not be determined.
-    pub elevated: Option<bool>,
-}
 
 /// Queries the foreground window and its process (a few syscalls; call sparingly).
 pub fn foreground() -> Foreground {
@@ -121,21 +108,48 @@ pub fn current_process_elevated() -> bool {
     *CACHE.get_or_init(|| token_elevated(unsafe { GetCurrentProcess() }).unwrap_or(false))
 }
 
+/// Whether `hwnd`, where a keyword was typed, is the window in `fg`.
+pub(super) fn is_target(hwnd: isize, fg: &Foreground) -> bool {
+    fg.hwnd == hwnd
+}
+
+/// Whether the application is in a list of executable names. Always known here; macOS can't always say.
+pub(super) fn app_listed(fg: &Foreground, names: &[String]) -> Option<bool> {
+    Some(names.iter().any(|name| same_app(name, &fg.exe)))
+}
+
+/// Why nothing may be typed into this window, if so.
+pub(super) fn obstacle(fg: &Foreground) -> Option<SkipReason> {
+    (fg.elevated == Some(true) && !current_process_elevated()).then_some(SkipReason::ElevatedTarget)
+}
+
+/// Windows asks for no permission.
+pub(super) fn check_permission() -> Result<(), ExpanderError> {
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------------------------
 // Hook thread
 // ---------------------------------------------------------------------------------------------
 
+/// The running hook thread, seen from the outside.
+#[derive(Debug)]
+pub(super) struct HookHandle {
+    thread_id: u32,
+}
+
+impl HookHandle {
+    /// Asks the thread to unhook and end.
+    pub(super) fn stop(&self) {
+        if let Err(e) = unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) } {
+            log::warn!("snippets: could not signal the hook thread: {e}");
+        }
+    }
+}
+
 struct HookState {
-    shared: Arc<Shared>,
-    jobs: Sender<Job>,
-    matcher: Matcher,
-    store_generation: Option<u64>,
-    config_generation: Option<u64>,
-    disabled_apps: Vec<String>,
-    foreground: Foreground,
-    foreground_disabled: bool,
+    tracker: Tracker,
     caps_lock: bool,
-    was_enabled: bool,
 }
 
 thread_local! {
@@ -143,17 +157,17 @@ thread_local! {
 }
 
 /// Body of the hook thread: installs the hooks, reports readiness, pumps messages until `WM_QUIT`,
-/// then unhooks. `ready` receives the thread id on success or the `SetWindowsHookExW` error.
+/// then unhooks. `ready` receives the thread's handle on success or the `SetWindowsHookExW` error.
 pub(super) fn hook_thread_main(
     shared: Arc<Shared>,
     jobs: Sender<Job>,
-    ready: Sender<Result<u32, windows::core::Error>>,
+    ready: Sender<Result<HookHandle, ExpanderError>>,
 ) {
     let module = unsafe { GetModuleHandleW(None) }.map(|m| HINSTANCE(m.0)).ok();
     let keyboard: HHOOK = match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0) } {
         Ok(h) => h,
         Err(e) => {
-            let _ = ready.send(Err(e));
+            let _ = ready.send(Err(ExpanderError::Hook(e)));
             return;
         }
     };
@@ -166,20 +180,9 @@ pub(super) fn hook_thread_main(
     };
     let caps_lock = unsafe { GetKeyState(i32::from(VK_CAPITAL.0)) } & 1 != 0;
     STATE.with(|s| {
-        *s.borrow_mut() = Some(HookState {
-            shared,
-            jobs,
-            matcher: Matcher::default(),
-            store_generation: None,
-            config_generation: None,
-            disabled_apps: Vec::new(),
-            foreground: Foreground::default(),
-            foreground_disabled: false,
-            caps_lock,
-            was_enabled: false,
-        });
+        *s.borrow_mut() = Some(HookState { tracker: Tracker::new(shared, jobs), caps_lock });
     });
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
+    let _ = ready.send(Ok(HookHandle { thread_id: unsafe { GetCurrentThreadId() } }));
 
     let mut msg = MSG::default();
     // GetMessageW returns 0 on WM_QUIT and -1 on error; both end the loop.
@@ -231,7 +234,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                 if let Ok(mut s) = s.try_borrow_mut()
                     && let Some(state) = s.as_mut()
                 {
-                    state.matcher.reset();
+                    state.tracker.reset();
                 }
             });
         }
@@ -253,16 +256,9 @@ enum Translated {
 impl HookState {
     /// Runs inside the hook callback: must stay fast (no I/O, no blocking, no window messages).
     fn on_key(&mut self, info: &KBDLLHOOKSTRUCT) {
-        if !self.shared.enabled.load(std::sync::atomic::Ordering::Relaxed) {
-            self.was_enabled = false;
+        if !self.tracker.begin() {
             return;
         }
-        if !self.was_enabled {
-            self.was_enabled = true;
-            self.matcher.reset();
-        }
-        self.refresh_config();
-        self.refresh_keywords();
 
         let vk = VIRTUAL_KEY(info.vkCode as u16);
         if vk == VK_CAPITAL {
@@ -289,12 +285,7 @@ impl HookState {
         }
 
         let hwnd = unsafe { GetForegroundWindow() }.0 as isize;
-        if hwnd != self.foreground.hwnd {
-            self.foreground = foreground();
-            self.foreground_disabled = self.app_disabled(&self.foreground.exe);
-            self.matcher.reset();
-        }
-        if self.foreground_disabled {
+        if !self.tracker.enter(hwnd, foreground) {
             return;
         }
 
@@ -304,7 +295,7 @@ impl HookState {
         // AltGr arrives as right Alt plus a synthetic left Ctrl: that is typing, not a chord.
         let alt_gr = ctrl && key_down(VK_RMENU);
         if win || (!alt_gr && (ctrl || alt)) {
-            self.matcher.reset();
+            self.tracker.reset();
             return;
         }
 
@@ -321,18 +312,7 @@ impl HookState {
             },
         };
         for input in inputs {
-            if let Some(expansion) = self.matcher.feed(input) {
-                let job = Job {
-                    keyword: expansion.keyword,
-                    delete_chars: expansion.delete_chars,
-                    restore_delimiter: expansion.restore_delimiter,
-                    hwnd: self.foreground.hwnd,
-                };
-                if self.jobs.send(job).is_err() {
-                    log::warn!("snippets: expansion worker is gone");
-                }
-                self.matcher.reset();
-            }
+            self.tracker.feed(input);
         }
     }
 
@@ -346,7 +326,7 @@ impl HookState {
         if self.caps_lock {
             state[usize::from(VK_CAPITAL.0)] = 0x01;
         }
-        let layout = unsafe { GetKeyboardLayout(self.foreground.thread_id) };
+        let layout = unsafe { GetKeyboardLayout(self.tracker.foreground().thread_id) };
         let mut buf = [0u16; 8];
         let n = unsafe {
             ToUnicodeEx(info.vkCode, info.scanCode, &state, &mut buf, TOUNICODE_NO_STATE_CHANGE, Some(layout))
@@ -357,77 +337,23 @@ impl HookState {
             n => Translated::Chars(String::from_utf16_lossy(&buf[..(n as usize).min(buf.len())])),
         }
     }
-
-    fn refresh_config(&mut self) {
-        let generation = self.shared.config_generation.load(std::sync::atomic::Ordering::Acquire);
-        if self.config_generation == Some(generation) {
-            return;
-        }
-        self.config_generation = Some(generation);
-        let config = self.shared.config.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        self.matcher.set_config(config.matcher_config());
-        self.disabled_apps = config.disabled_apps.iter().map(|a| normalize_exe(a)).collect();
-        self.foreground_disabled = self.app_disabled(&self.foreground.exe);
-    }
-
-    fn refresh_keywords(&mut self) {
-        let generation = self.shared.store.generation();
-        if self.store_generation == Some(generation) {
-            return;
-        }
-        self.store_generation = Some(generation);
-        self.matcher.set_keywords(self.shared.store.keywords().into_iter().map(|(k, _)| k));
-    }
-
-    fn app_disabled(&self, exe: &str) -> bool {
-        !exe.is_empty() && self.disabled_apps.iter().any(|d| *d == normalize_exe(exe))
-    }
 }
 
 /// Lower-case file name with `.exe` appended when missing.
-pub(super) fn normalize_exe(name: &str) -> String {
+fn normalize_exe(name: &str) -> String {
     let name = name.trim().rsplit(['\\', '/']).next().unwrap_or("").to_lowercase();
     if name.is_empty() || name.ends_with(".exe") { name } else { format!("{name}.exe") }
+}
+
+/// Whether two executable names or paths mean the same program (any case, `.exe` optional).
+pub(super) fn same_app(a: &str, b: &str) -> bool {
+    let a = normalize_exe(a);
+    !a.is_empty() && a == normalize_exe(b)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Injection
 // ---------------------------------------------------------------------------------------------
-
-/// How the text was delivered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InsertMethod {
-    /// `SendInput` with `KEYEVENTF_UNICODE` events, one per UTF-16 unit.
-    Unicode,
-    /// Set the clipboard and sent Ctrl+V, then restored the previous clipboard text.
-    Clipboard,
-}
-
-/// Timing and routing knobs for text injection ([`paste_text`](super::paste_text) and the expander).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InjectOptions {
-    /// Pause after each batch of keys so slow applications keep up.
-    pub key_delay: Duration,
-    /// Text with at least this many characters (or any line break / tab) goes through the clipboard.
-    pub unicode_limit: usize,
-    /// How long to wait after Ctrl+V before restoring the previous clipboard text.
-    pub clipboard_restore_delay: Duration,
-}
-
-impl Default for InjectOptions {
-    fn default() -> Self {
-        Self {
-            key_delay: Duration::from_millis(5),
-            unicode_limit: 200,
-            clipboard_restore_delay: Duration::from_millis(400),
-        }
-    }
-}
-
-/// True when `text` should be typed as Unicode key events rather than pasted.
-pub fn use_unicode(text: &str, limit: usize) -> bool {
-    !text.contains(['\n', '\r', '\t']) && text.chars().count() < limit
-}
 
 fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(u32::from(vk.0), MAPVK_VK_TO_VSC) } as u16;
@@ -498,7 +424,7 @@ fn send_delimiter(d: Delimiter, key_delay: Duration) -> Result<(), String> {
 /// `restore_delimiter` and finally moves the caret left to `rendered.cursor`.
 ///
 /// Blocking (sleeps for the configured delays); call from a worker thread.
-pub fn inject(
+pub(super) fn inject(
     rendered: &Rendered,
     delete_chars: usize,
     restore_delimiter: Option<Delimiter>,
@@ -694,18 +620,6 @@ mod tests {
     }
 
     #[test]
-    fn unicode_routing() {
-        assert!(use_unicode("short", 200));
-        assert!(!use_unicode("two\nlines", 200));
-        assert!(!use_unicode("tab\there", 200));
-        assert!(!use_unicode("cr\rhere", 200));
-        assert!(!use_unicode(&"x".repeat(200), 200));
-        assert!(use_unicode(&"x".repeat(199), 200));
-        assert!(use_unicode(&"😀".repeat(199), 200), "counts chars, not bytes or units");
-        assert!(use_unicode("", 1));
-    }
-
-    #[test]
     fn crlf_normalisation() {
         assert_eq!(to_crlf("a\nb"), "a\r\nb");
         assert_eq!(to_crlf("a\r\nb"), "a\r\nb");
@@ -720,6 +634,9 @@ mod tests {
         assert_eq!(normalize_exe("KeePass"), "keepass.exe");
         assert_eq!(normalize_exe(" C:\\Apps\\Bitwarden.EXE "), "bitwarden.exe");
         assert_eq!(normalize_exe(""), "");
+        assert!(same_app("KeePass", "C:\\Apps\\keepass.exe"));
+        assert!(!same_app("KeePass", "KeePassXC.exe"));
+        assert!(!same_app("", ""));
     }
 
     #[test]
@@ -729,12 +646,5 @@ mod tests {
         assert!(fg.exe.is_empty() || fg.exe.contains('.') || !fg.exe.contains('\\'));
         let _ = current_process_elevated();
         assert_eq!(current_process_elevated(), current_process_elevated());
-    }
-
-    #[test]
-    fn inject_options_default() {
-        let o = InjectOptions::default();
-        assert_eq!(o.unicode_limit, 200);
-        assert_eq!(o.clipboard_restore_delay, Duration::from_millis(400));
     }
 }

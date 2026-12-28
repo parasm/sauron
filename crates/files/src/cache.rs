@@ -154,11 +154,12 @@ pub(crate) fn load(dir: &Path, fingerprint: u64) -> Option<(Store, SystemTime)> 
 mod tests {
     use super::*;
     use crate::store::tests::store_from;
+    use crate::testutil::abs;
 
     #[test]
     fn round_trip_preserves_entries_and_paths() {
-        let mut s = store_from(r"C:\u", &["Documents/Work/Report.pdf", "Documents/Notes.md", "music/", "ünï/cödé.txt"]);
-        s.remove_path(Path::new(r"C:\u\Documents\Notes.md"));
+        let mut s = store_from("u", &["Documents/Work/Report.pdf", "Documents/Notes.md", "music/", "ünï/cödé.txt"]);
+        s.remove_path(&abs("u/Documents/Notes.md"));
         let compact = s.compacted();
         let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let bytes = encode(&compact, 42, when);
@@ -166,10 +167,10 @@ mod tests {
         assert_eq!(saved, when);
         assert_eq!(back.live(), 6, "Documents, Work, Report.pdf, music, ünï, cödé.txt");
         assert_eq!(back.roots(), compact.roots());
-        for p in [r"C:\u\Documents\Work\Report.pdf", r"C:\u\music", r"C:\u\ünï\cödé.txt"] {
-            assert!(back.find_path(Path::new(p)).is_some(), "{p}");
+        for p in ["u/Documents/Work/Report.pdf", "u/music", "u/ünï/cödé.txt"] {
+            assert!(back.find_path(&abs(p)).is_some(), "{p}");
         }
-        assert!(back.find_path(Path::new(r"C:\u\Documents\Notes.md")).is_none());
+        assert!(back.find_path(&abs("u/Documents/Notes.md")).is_none());
         assert!(decode(&bytes, 43).is_none(), "fingerprint mismatch");
         let mut bad = bytes.clone();
         bad[40] ^= 1;
@@ -181,7 +182,7 @@ mod tests {
     #[test]
     fn write_and_load_through_the_file_system() {
         let dir = tempfile::tempdir().unwrap();
-        let s = store_from(r"C:\u", &["a/b.txt"]);
+        let s = store_from("u", &["a/b.txt"]);
         let bytes = encode(&s, 7, SystemTime::now());
         write(dir.path(), &bytes).unwrap();
         let (back, _) = load(dir.path(), 7).unwrap();

@@ -1,5 +1,5 @@
-//! `sauron://` deeplinks: per-user protocol registration (HKCU\Software\Classes\sauron)
-//! and hand-off from a freshly launched process to the running instance.
+//! `sauron://` deeplinks: parsing, and hand-off from a freshly launched process to the
+//! running instance. Registering the protocol is OS-specific (`ensure_registered`).
 //!
 //! Supported links:
 //!   sauron://open                     summon the Eye
@@ -7,13 +7,14 @@
 //!   sauron://settings[/<tab>]         open Settings (appearance|shortcuts|quicklinks|widgets|general)
 //!   sauron://run/<item id>            run a root item's primary action (e.g. app:…, sys:lock, ql:g)
 
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_RT_REG_SZ, RegCloseKey,
-    RegCreateKeyExW, RegGetValueW, RegSetValueExW,
-};
-use windows::core::{PCWSTR, w};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{paths, wide};
+use super::paths;
+
+pub use super::os::deeplink::ensure_registered;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Deeplink {
@@ -53,12 +54,13 @@ pub fn decode(s: &str) -> String {
     while i < bytes.len() {
         match bytes[i] {
             b'%' if i + 2 < bytes.len() => {
-                match u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                    Ok(b) => {
+                // Slice bytes, not the string: the two bytes may cut a multi-byte character in half.
+                match std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                    Some(b) => {
                         out.push(b);
                         i += 3;
                     }
-                    Err(_) => {
+                    None => {
                         out.push(b'%');
                         i += 1;
                     }
@@ -81,70 +83,61 @@ pub fn link_for_item(id: &str) -> String {
     format!("sauron://run/{}", crate::providers::web::encode(id))
 }
 
-const CLASSES_KEY: PCWSTR = w!("Software\\Classes\\sauron");
-const COMMAND_KEY: PCWSTR = w!("Software\\Classes\\sauron\\shell\\open\\command");
+/// Links that arrived in this process.
+static ARRIVED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-fn read_command() -> Option<String> {
-    unsafe {
-        let mut size = 0u32;
-        RegGetValueW(HKEY_CURRENT_USER, COMMAND_KEY, PCWSTR::null(), RRF_RT_REG_SZ, None, None, Some(&mut size)).ok().ok()?;
-        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
-        RegGetValueW(HKEY_CURRENT_USER, COMMAND_KEY, PCWSTR::null(), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut size))
-            .ok()
-            .ok()?;
-        Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_owned())
-    }
+/// Running instance: keep a link for [`take_pending`].
+#[cfg_attr(windows, allow(dead_code))]
+pub fn arrived(url: &str) {
+    ARRIVED.lock().unwrap_or_else(|e| e.into_inner()).push(url.to_owned());
 }
 
-fn set_string(subkey: PCWSTR, name: PCWSTR, value: &str) -> Result<(), String> {
-    unsafe {
-        let mut key = HKEY::default();
-        RegCreateKeyExW(HKEY_CURRENT_USER, subkey, None, PCWSTR::null(), REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut key, None)
-            .ok()
-            .map_err(|e| e.to_string())?;
-        let data = wide(value);
-        let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
-        let r = RegSetValueExW(key, name, None, REG_SZ, Some(bytes)).ok().map_err(|e| e.to_string());
-        let _ = RegCloseKey(key);
-        r
-    }
-}
-
-/// Registers `sauron://` for the current user if it's missing or points at an
-/// executable that no longer exists. Leaves a valid registration alone.
-pub fn ensure_registered() {
-    let current = read_command();
-    let valid = current.as_deref().and_then(|c| c.strip_prefix('"')).and_then(|c| c.split('"').next()).is_some_and(|p| std::path::Path::new(p).exists());
-    if valid {
-        return;
-    }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let exe = exe.display().to_string();
-    let result = set_string(CLASSES_KEY, PCWSTR::null(), "URL:Sauron Protocol")
-        .and_then(|_| set_string(CLASSES_KEY, w!("URL Protocol"), ""))
-        .and_then(|_| set_string(w!("Software\\Classes\\sauron\\DefaultIcon"), PCWSTR::null(), &format!("\"{exe}\",0")))
-        .and_then(|_| set_string(COMMAND_KEY, PCWSTR::null(), &format!("\"{exe}\" --deeplink \"%1\"")));
-    match result {
-        Ok(()) => log::info!("registered sauron:// protocol"),
-        Err(e) => log::warn!("could not register sauron://: {e}"),
-    }
-}
-
-fn pending_file() -> std::path::PathBuf {
-    paths::data_dir().join("pending-deeplink.txt")
-}
+const PENDING: &str = "pending-deeplink";
 
 /// Second instance: leave the link for the running Sauron to pick up.
 pub fn hand_off(url: &str) {
-    let _ = std::fs::write(pending_file(), url);
+    hand_off_in(&paths::data_dir(), url);
 }
 
-/// Running instance: take a handed-off link, if any.
-pub fn take_pending() -> Option<String> {
-    let path = pending_file();
-    let url = std::fs::read_to_string(&path).ok()?;
-    let _ = std::fs::remove_file(path);
-    Some(url.trim().to_owned()).filter(|u| !u.is_empty())
+/// One file per link, so that several in quick succession don't overwrite each other.
+fn hand_off_in(dir: &Path, url: &str) {
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let name = format!("{PENDING}-{now:020}-{}-{}", std::process::id(), COUNT.fetch_add(1, Ordering::Relaxed));
+    // Under another name until it is complete.
+    let unfinished = dir.join(format!("{name}.tmp"));
+    let written = std::fs::write(&unfinished, url).and_then(|()| std::fs::rename(&unfinished, dir.join(format!("{name}.txt"))));
+    if let Err(e) = written {
+        log::warn!("could not hand over the link: {e}");
+    }
+}
+
+/// Running instance: take the links that have come in, oldest first.
+pub fn take_pending() -> Vec<String> {
+    let mut links = take_handed_off(&paths::data_dir());
+    links.append(&mut ARRIVED.lock().unwrap_or_else(|e| e.into_inner()));
+    links
+}
+
+fn take_handed_off(dir: &Path) -> Vec<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(PENDING) && name.ends_with(".txt")
+        })
+        .map(|e| e.path())
+        .collect();
+    files.sort();
+    let take = |path: PathBuf| {
+        let url = std::fs::read_to_string(&path);
+        // A link that couldn't be removed would come back with every summons.
+        std::fs::remove_file(path).and(url).ok()
+    };
+    files.into_iter().filter_map(take).map(|url| url.trim().to_owned()).filter(|url| !url.is_empty()).collect()
 }
 
 #[cfg(test)]
@@ -161,6 +154,33 @@ mod tests {
         assert_eq!(parse("sauron://run/sys%3Alock"), Some(Deeplink::Run("sys:lock".into())));
         assert_eq!(parse("sauron://nope"), None);
         assert_eq!(parse("https://example.com"), None);
+    }
+
+    #[test]
+    fn links_are_handed_over_in_order() {
+        let dir = std::env::temp_dir().join(format!("sauron-links-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(take_handed_off(&dir).is_empty());
+        for i in 0..12 {
+            hand_off_in(&dir, &format!("sauron://run/{i}\n"));
+        }
+        // From a Sauron before the update, and one that is still being written.
+        std::fs::write(dir.join("pending-deeplink.txt"), "sauron://open").unwrap();
+        std::fs::write(dir.join("pending-deeplink-0-0-0.tmp"), "sauron://ru").unwrap();
+        let links = take_handed_off(&dir);
+        let numbered: Vec<String> = (0..12).map(|i| format!("sauron://run/{i}")).collect();
+        assert_eq!(links.iter().filter(|l| *l != "sauron://open").cloned().collect::<Vec<_>>(), numbered);
+        assert_eq!(links.len(), 13);
+        assert!(take_handed_off(&dir).is_empty(), "only once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_escapes_are_kept_as_text() {
+        for s in ["%aé", "%é", "%", "%4", "%zz", "100%"] {
+            assert_eq!(decode(s), s);
+        }
+        assert_eq!(decode("%C3%A9%"), "é%");
     }
 
     #[test]

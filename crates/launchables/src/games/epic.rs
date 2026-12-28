@@ -1,4 +1,5 @@
-//! Epic Games Launcher: `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests\*.item`.
+//! Epic Games Launcher: `Epic\EpicGamesLauncher\Data\Manifests\*.item` in `%ProgramData%`
+//! or, on macOS, in `~/Library/Application Support`.
 
 use std::path::{Path, PathBuf};
 
@@ -30,14 +31,27 @@ pub(crate) struct Manifest {
     pub main_game_app_name: Option<String>,
 }
 
-pub(crate) fn manifests_dir() -> PathBuf {
-    let program_data = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    program_data.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests")
+#[cfg(windows)]
+fn data_dir() -> Option<PathBuf> {
+    Some(std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData")))
 }
 
-pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
-    let dir = manifests_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+#[cfg(target_os = "macos")]
+fn data_dir() -> Option<PathBuf> {
+    super::mac::support_dir()
+}
+
+pub(crate) fn manifests_dir() -> Option<PathBuf> {
+    Some(data_dir()?.join("Epic").join("EpicGamesLauncher").join("Data").join("Manifests"))
+}
+
+pub(crate) fn discover(report: &mut LauncherReport, all_disks: bool) -> Vec<Game> {
+    manifests_dir().map(|dir| discover_in(&dir, report, all_disks)).unwrap_or_default()
+}
+
+/// The games with a manifest in `dir`.
+fn discover_in(dir: &Path, report: &mut LauncherReport, all_disks: bool) -> Vec<Game> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     report.installed = true;
     let mut games = Vec::new();
     for entry in entries.flatten() {
@@ -53,7 +67,7 @@ pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
             }
         };
         match parse_manifest(&text) {
-            Ok(manifest) => match manifest.to_game() {
+            Ok(manifest) => match manifest.to_game(all_disks) {
                 Some(game) => games.push(game),
                 None => report.skipped += 1,
             },
@@ -74,8 +88,9 @@ pub(crate) fn parse_manifest(text: &str) -> Result<Manifest, String> {
 
 impl Manifest {
     /// `None` for DLC, add-ons, incomplete installs and manifests missing the
-    /// catalog ids the launch URL needs.
-    pub(crate) fn to_game(&self) -> Option<Game> {
+    /// catalog ids the launch URL needs. A game on another disk that is to be left alone
+    /// (`all_disks`) has no `exe` and icon.
+    pub(crate) fn to_game(&self, all_disks: bool) -> Option<Game> {
         if self.is_application == Some(false) || self.is_incomplete_install == Some(true) {
             return None;
         }
@@ -90,12 +105,21 @@ impl Manifest {
             return None;
         }
         let install_dir = (!self.install_location.trim().is_empty()).then(|| PathBuf::from(self.install_location.trim()));
+        #[cfg(windows)]
+        let _ = all_disks;
         let exe = match (&install_dir, self.launch_executable.trim()) {
             (Some(dir), exe) if !exe.is_empty() => {
                 let exe = Path::new(exe);
                 Some(if exe.is_absolute() { exe.to_path_buf() } else { dir.join(exe) })
             }
             _ => None,
+        };
+        // The app rather than the program inside it, which has no icon.
+        #[cfg(target_os = "macos")]
+        let exe = match exe {
+            _ if !install_dir.as_deref().is_none_or(|dir| super::may_open(dir, all_disks)) => None,
+            Some(exe) => Some(super::mac::app_of(exe)),
+            None => install_dir.as_deref().and_then(|dir| super::mac::find_app(dir, &self.display_name)),
         };
         Some(Game {
             id: format!("epic:{}", self.app_name),
@@ -115,6 +139,7 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::TempDir;
 
     const ITEM: &str = r#"{
 	"FormatVersion": 0,
@@ -143,36 +168,98 @@ mod tests {
         let m = parse_manifest(ITEM).unwrap();
         assert_eq!(m.display_name, "Fortnite");
         assert_eq!(m.is_application, Some(true));
-        let g = m.to_game().unwrap();
+        let g = m.to_game(true).unwrap();
         assert_eq!(g.id, "epic:Fortnite");
         assert_eq!(g.launcher, Launcher::Epic);
         assert_eq!(g.launch, "com.epicgames.launcher://apps/fn%3A4fe75bbc5a674f4f9b356b5c90567da5%3AFortnite?action=launch&silent=true");
         assert_eq!(g.install_dir, Some(PathBuf::from(r"D:\Epic\Game")));
+        #[cfg(windows)]
         assert_eq!(g.exe, Some(PathBuf::from(r"D:\Epic\Game\Binaries\Win64\Game-Win64-Shipping.exe")));
         assert_eq!(g.icon, g.exe);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_games_are_apps() {
+        let item = ITEM
+            .replace("D:\\\\Epic\\\\Game", "/Users/Shared/Epic Games/Fortnite")
+            .replace("Binaries\\\\Win64\\\\Game-Win64-Shipping.exe", "FortniteGame/Binaries/Mac/Fortnite.app/Contents/MacOS/Fortnite");
+        let g = parse_manifest(&item).unwrap().to_game(true).unwrap();
+        assert_eq!(g.install_dir, Some(PathBuf::from("/Users/Shared/Epic Games/Fortnite")));
+        assert_eq!(g.exe, Some(PathBuf::from("/Users/Shared/Epic Games/Fortnite/FortniteGame/Binaries/Mac/Fortnite.app")));
+        assert_eq!(g.icon, g.exe);
+        assert!(manifests_dir().is_some_and(|d| d.ends_with("Library/Application Support/Epic/EpicGamesLauncher/Data/Manifests")));
+    }
+
+    #[test]
+    fn discovers_manifests_in_a_folder() {
+        let dir = TempDir::new("epic");
+        let game = dir.path().join("My Game");
+        let with = |name: &str, location: &Path| {
+            serde_json::json!({
+                "DisplayName": name, "CatalogNamespace": "ns", "CatalogItemId": "item", "AppName": name.to_lowercase(),
+                "InstallLocation": location, "LaunchExecutable": "", "bIsApplication": true
+            })
+            .to_string()
+        };
+        dir.write("Manifests/one.item", with("One", &game));
+        dir.write("Manifests/TWO.ITEM", with("Two", &dir.path().join("gone")));
+        dir.write("Manifests/dlc.item", r#"{"AppName":"dlc","MainGameAppName":"one"}"#);
+        dir.write("Manifests/broken.item", "{");
+        dir.write("Manifests/readme.txt", "ignored");
+        dir.write("My Game/One.app/Contents/Info.plist", b"x");
+
+        let mut report = LauncherReport::new(Launcher::Epic);
+        let mut games = discover_in(&dir.path().join("Manifests"), &mut report, true);
+        games.sort_by(|a, b| a.id.cmp(&b.id));
+        assert!(report.installed);
+        assert_eq!(games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(), ["epic:one", "epic:two"]);
+        assert_eq!((report.skipped, report.warnings.len()), (1, 1), "{:?}", report.warnings);
+        assert!(report.warnings[0].contains("broken.item"));
+        assert_eq!(games[0].install_dir.as_deref(), Some(game.as_path()));
+        // Without a launch executable, a Mac still finds the app.
+        assert_eq!(games[0].exe, cfg!(target_os = "macos").then(|| game.join("One.app")));
+        assert_eq!(games[1].exe, None);
+
+        let mut report = LauncherReport::new(Launcher::Epic);
+        assert!(discover_in(&dir.path().join("nothing"), &mut report, true).is_empty());
+        assert!(!report.installed && report.warnings.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn games_on_other_disks_are_listed_but_not_looked_into() {
+        // Not connected, so nothing here can make macOS ask.
+        let item = serde_json::json!({
+            "DisplayName": "One", "CatalogNamespace": "ns", "CatalogItemId": "item", "AppName": "one",
+            "InstallLocation": "/Volumes/Sauron test disk/One", "LaunchExecutable": "One.app/Contents/MacOS/One"
+        });
+        let manifest = parse_manifest(&item.to_string()).unwrap();
+        assert_eq!(manifest.to_game(false).unwrap().icon, None);
+        assert_eq!(manifest.to_game(true).unwrap().icon, Some("/Volumes/Sauron test disk/One/One.app".into()));
     }
 
     #[test]
     fn skips_dlc_tools_and_incomplete_installs() {
         let dlc = ITEM.replace("\"MainGameAppName\": \"Fortnite\"", "\"MainGameAppName\": \"OtherGame\"");
-        assert!(parse_manifest(&dlc).unwrap().to_game().is_none());
+        assert!(parse_manifest(&dlc).unwrap().to_game(true).is_none());
         let tool = ITEM.replace("\"bIsApplication\": true", "\"bIsApplication\": false");
-        assert!(parse_manifest(&tool).unwrap().to_game().is_none());
+        assert!(parse_manifest(&tool).unwrap().to_game(true).is_none());
         let partial = ITEM.replace("\"bIsIncompleteInstall\": false", "\"bIsIncompleteInstall\": true");
-        assert!(parse_manifest(&partial).unwrap().to_game().is_none());
+        assert!(parse_manifest(&partial).unwrap().to_game(true).is_none());
         let no_name = ITEM.replace("\"DisplayName\": \"Fortnite\"", "\"DisplayName\": \" \"");
-        assert!(parse_manifest(&no_name).unwrap().to_game().is_none());
+        assert!(parse_manifest(&no_name).unwrap().to_game(true).is_none());
     }
 
     #[test]
     fn tolerates_missing_optional_fields() {
         let minimal = r#"{"DisplayName":"Old","CatalogNamespace":"ns","CatalogItemId":"id","AppName":"old"}"#;
-        let g = parse_manifest(minimal).unwrap().to_game().unwrap();
+        let g = parse_manifest(minimal).unwrap().to_game(true).unwrap();
         assert_eq!(g.install_dir, None);
         assert_eq!(g.exe, None);
         assert_eq!(g.icon, None);
         assert!(parse_manifest("{ nope").is_err());
         assert!(parse_manifest("[]").is_err());
-        assert!(parse_manifest("{}").unwrap().to_game().is_none(), "no ids → no launch URL");
+        assert!(parse_manifest("{}").unwrap().to_game(true).is_none(), "no ids → no launch URL");
     }
 }

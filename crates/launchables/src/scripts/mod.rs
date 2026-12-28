@@ -1,8 +1,8 @@
-//! Raycast-compatible Script Commands on Windows.
+//! Raycast-compatible Script Commands.
 //!
-//! A script command is any `.ps1`, `.bat`, `.cmd`, `.py`, `.js` or `.sh` file whose
-//! first 60 lines carry metadata comments such as `# @raycast.title Say Hello`
-//! (`@sauron.<key>` works too and wins over `@raycast.<key>`):
+//! A script command is any script file whose first 60 lines carry metadata comments such
+//! as `# @raycast.title Say Hello` (`@sauron.<key>` works too and wins over
+//! `@raycast.<key>`):
 //!
 //! ```text
 //! # Required parameters:
@@ -13,6 +13,14 @@
 //! # @raycast.icon 👋
 //! # @raycast.argument1 { "type": "text", "placeholder": "Name" }
 //! ```
+//!
+//! Which files count as scripts depends on the system (see [`Interpreter`]):
+//!
+//! * Windows: `.ps1`, `.bat`, `.cmd`, `.py`, `.js` and `.sh`.
+//! * macOS: `.sh`, `.py`, `.js`, `.rb`, `.swift`, `.applescript` (and `.scpt` as text),
+//!   executables without extension that start with `#!`, and `.ps1` if `pwsh` is installed.
+//!
+//! What to call:
 //!
 //! * [`discover`] scans folders and parses metadata (call it on a worker thread).
 //! * [`run`] starts a script without blocking and returns a [`RunHandle`].
@@ -33,6 +41,8 @@ pub use interpreter::Interpreter;
 pub use metadata::{ParseOutcome, parse_argument, parse_refresh_time, parse_script};
 pub use refresher::{InlineOutput, InlineRefresher, RefresherOptions};
 pub use runner::{Notify, OUTPUT_LIMIT, RunError, RunHandle, RunOptions, RunResult, run};
+#[cfg(target_os = "macos")]
+pub(crate) use runner::start;
 
 /// Only the first this-many lines of a script are searched for metadata.
 pub const METADATA_LINES: usize = 60;
@@ -156,7 +166,8 @@ pub struct ScriptCommand {
     pub refresh_time: Option<Duration>,
     /// `@raycast.currentDirectoryPath`, expanded (`~`, `%VAR%`, `$VAR`) and absolute.
     pub current_dir: Option<PathBuf>,
-    /// Which interpreter runs the file (from its extension).
+    /// Which interpreter runs the file (from its extension; a `#!` line has its say when
+    /// the script is run).
     pub interpreter: Interpreter,
 }
 
@@ -202,9 +213,11 @@ pub struct Discovery {
     pub warnings: Vec<(PathBuf, String)>,
 }
 
-/// Stable id for a script path: FNV-1a of the lower-cased absolute path.
+/// Stable id for a script path: FNV-1a of the lower-cased absolute path. (Mac disks ignore
+/// case too, unless they were formatted not to.)
 pub fn script_id(path: &Path) -> String {
-    let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    let path = path.to_string_lossy();
+    let normalized = if cfg!(windows) { path.replace('/', "\\").to_lowercase() } else { path.to_lowercase() };
     format!("script:{:016x}", crate::util::fnv1a64(normalized.as_bytes()))
 }
 
@@ -212,8 +225,14 @@ pub fn script_id(path: &Path) -> String {
 ///
 /// Files without any `@raycast.`/`@sauron.` metadata are ignored silently, as are
 /// hidden files, `*.template.*` files (Raycast's convention for scripts that must be
-/// edited first) and scripts whose `platform` excludes Windows. Blocking file I/O:
-/// call it from a worker thread.
+/// edited first), scripts whose `platform` excludes this system, and kinds of scripts that
+/// don't run on it (`.bat` on macOS, `.ps1` on a Mac without `pwsh`).
+///
+/// Blocking: call it from a worker thread. Apart from the file I/O, the first call on macOS
+/// that finds something waits for the user's login shell to tell its `PATH`, so that [`run`]
+/// finds the user's tools. That is usually a fraction of a second, up to 2 seconds when a
+/// start-up file leaves something running in the background. A shell that hangs is ended
+/// after 5 seconds, which can take 2 more.
 pub fn discover(dirs: &[PathBuf]) -> Discovery {
     let mut discovery = Discovery::default();
     let mut seen = HashSet::new();
@@ -236,34 +255,52 @@ pub fn discover(dirs: &[PathBuf]) -> Discovery {
             }
         }
     }
+    if !discovery.commands.is_empty() {
+        crate::os::settle_path();
+    }
     discovery.commands.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()).then_with(|| a.path.cmp(&b.path)));
     discovery
 }
 
 /// Lists candidate script files and visible subfolders, sorted by name.
 fn list_dir(dir: &Path) -> std::io::Result<(Vec<PathBuf>, Vec<PathBuf>)> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     let mut files = Vec::new();
     let mut dirs = Vec::new();
     for entry in std::fs::read_dir(dir)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let Ok(meta) = entry.metadata() else { continue };
-        if name.starts_with('.') || meta.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0 {
+        if name.starts_with('.') {
             continue;
         }
+        let Some(meta) = crate::os::visible_metadata(&entry) else { continue };
         let path = entry.path();
         if meta.is_dir() {
             if name != "node_modules" && name != "__pycache__" {
                 dirs.push(path);
             }
-        } else if Interpreter::for_path(&path).is_some() && !name.to_lowercase().contains(".template.") {
+        } else if is_candidate(&path, &meta) && !name.to_lowercase().contains(".template.") {
             files.push(path);
         }
     }
     files.sort();
     dirs.sort();
     Ok((files, dirs))
+}
+
+/// Whether the file could be a script, going by its name.
+#[cfg(windows)]
+fn is_candidate(path: &Path, _meta: &std::fs::Metadata) -> bool {
+    Interpreter::for_path(path).is_some()
+}
+
+/// Whether the file could be a script, going by its name and permissions: without an
+/// extension it has to be executable.
+#[cfg(target_os = "macos")]
+fn is_candidate(path: &Path, meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    match path.extension() {
+        Some(_) => Interpreter::for_path(path).is_some(),
+        None => meta.permissions().mode() & 0o111 != 0,
+    }
 }
 
 fn consider(path: &Path, discovery: &mut Discovery, seen: &mut HashSet<String>) {
@@ -277,7 +314,12 @@ fn consider(path: &Path, discovery: &mut Discovery, seen: &mut HashSet<String>) 
             return;
         }
     };
-    match parse_script(path, &source) {
+    let outcome = parse_script(path, &source);
+    if outcome != ParseOutcome::NotAScriptCommand && !Interpreter::for_script(path, &source).is_none_or(Interpreter::runs_here) {
+        log::debug!("{}: this kind of script doesn't run on this system", path.display());
+        return;
+    }
+    match outcome {
         ParseOutcome::Command { command, warnings } => {
             discovery.warnings.extend(warnings.into_iter().map(|w| (path.to_path_buf(), w)));
             discovery.commands.push(*command);

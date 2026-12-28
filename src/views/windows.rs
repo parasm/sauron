@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use egui::{TextureHandle, TextureOptions};
 use sauron_desktop::{Layout, LayoutOptions, WindowInfo};
 
-use super::{Fuzzy, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, tile};
+use super::{After, Fuzzy, Job, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, tile};
 use crate::theme::Palette;
 
 /// Layouts offered on a window from the action panel.
@@ -63,7 +63,7 @@ impl WindowsView {
                     ranked.push((i, score + (self.windows.len() - i) as u32, hl));
                 }
             }
-            ranked.sort_by(|a, b| b.1.cmp(&a.1));
+            ranked.sort_by_key(|r| std::cmp::Reverse(r.1));
         }
         self.order = ranked.iter().map(|(i, _, _)| *i).collect();
         let p = self.palette;
@@ -125,36 +125,29 @@ impl View for WindowsView {
     }
 
     fn run(&mut self, _ctx: &ViewCtx, index: usize, action: usize) -> Outcome {
-        let Some(w) = self.selected(index).cloned() else { return Outcome::Stay };
-        let fail = |what: &str, e: sauron_desktop::Error| Outcome::Toast(format!("Couldn't {what}: {e}"));
-        match action {
-            0 => match sauron_desktop::activate(w.hwnd) {
-                Ok(()) => Outcome::Hide,
-                Err(e) => fail("switch to that window", e),
-            },
-            1 => match sauron_desktop::close(w.hwnd) {
-                Ok(()) => Outcome::HideWithToast(format!("Closing {}", w.app_name)),
-                Err(e) => fail("close it", e),
-            },
-            2 => match sauron_desktop::minimize(w.hwnd) {
-                Ok(()) => {
-                    self.last_query = None; // refresh the "minimized" tag
-                    Outcome::Stay
-                }
-                Err(e) => fail("minimize it", e),
-            },
-            3 => match sauron_desktop::toggle_maximize(w.hwnd) {
-                Ok(()) => Outcome::Hide,
-                Err(e) => fail("maximize it", e),
-            },
-            n => match QUICK_LAYOUTS.get(n - 4) {
-                Some(layout) => match sauron_desktop::apply_layout(w.hwnd, *layout, &self.layout_opts) {
-                    Ok(()) => Outcome::Hide,
-                    Err(e) => fail("move it", e),
-                },
-                None => Outcome::Stay,
-            },
+        let Some(w) = self.selected(index) else { return Outcome::Stay };
+        let hwnd = w.hwnd;
+        Outcome::Job(match action {
+            0 => Job::new("switch to that window", After::Hide, move || sauron_desktop::activate(hwnd)),
+            1 => Job::new("close it", After::HideWithToast(format!("Closing {}", w.app_name)), move || sauron_desktop::close(hwnd)),
+            2 => Job::new("minimize it", After::Minimized(hwnd), move || sauron_desktop::minimize(hwnd)),
+            3 => Job::new("maximize it", After::Hide, move || sauron_desktop::toggle_maximize(hwnd)),
+            n => {
+                let Some(layout) = QUICK_LAYOUTS.get(n - 4).copied() else { return Outcome::Stay };
+                let opts = self.layout_opts;
+                Job::new("move it", After::Hide, move || sauron_desktop::apply_layout(hwnd, layout, &opts))
+            }
+        })
+    }
+
+    /// Only marks it. Reading the list again would move other windows into the selected row, and
+    /// on macOS an app doesn't answer while it is minimizing.
+    fn minimized(&mut self, window: isize) {
+        if let Some(w) = self.windows.iter_mut().find(|w| w.hwnd == window) {
+            w.is_minimized = true;
+            w.is_maximized = false;
         }
+        self.last_query = None;
     }
 
     fn empty_text(&self) -> String {

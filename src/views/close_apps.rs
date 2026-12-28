@@ -5,11 +5,12 @@
 
 use std::collections::BTreeMap;
 
-use sauron_gaming::processes::{KeepReason, KillPlan};
+use sauron_gaming::processes::{KeepReason, KillPlan, ProcessInfo, whitelist_entries_for};
 
 use super::{AppCmd, Detail, DetailBody, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, tile};
 use crate::config::GamingConfig;
 use crate::gaming;
+use crate::platform::wording::{self, per_os};
 use crate::theme::{Palette, lerp};
 
 /// One executable's processes, on either side of the plan.
@@ -108,7 +109,7 @@ impl CloseAppsView {
                     r.section = Some(kill_section.clone());
                 }
                 Some(reason) => {
-                    let why = if g.exe.eq_ignore_ascii_case("sauron.exe") { "this is Sauron".to_owned() } else { reason.to_string() };
+                    let why = if nice(&g.exe).eq_ignore_ascii_case("sauron") { "this is Sauron".to_owned() } else { reason.to_string() };
                     r.subtitle = format!("{why}{procs}");
                     r.icon = RowIcon::Glyph("✓".into(), lerp(tile(&p), p.ok, 0.35));
                     r.section = Some("Kept".into());
@@ -119,13 +120,39 @@ impl CloseAppsView {
         }
     }
 
+    /// Removes the whitelist entries that keep an app. It may be listed in many ways: by its
+    /// name, its bundle identifier, its path.
+    fn stop_keeping(&mut self, exe: String) -> Outcome {
+        let is_it = |p: &ProcessInfo| p.exe_name.eq_ignore_ascii_case(&exe);
+        let processes: Vec<ProcessInfo> = self.plan.keep.iter().map(|(p, _)| p).filter(|p| is_it(p)).cloned().collect();
+        let this_time = whitelist_entries_for(&self.extra_keep, &processes);
+        self.extra_keep.retain(|w| !this_time.contains(w));
+        let entries = whitelist_entries_for(&self.cfg.whitelist, &processes);
+        if let Some(entry) = entries.iter().find(|e| covers_more(e)) {
+            return Outcome::App(AppCmd::EditWhitelist { exe, entry: entry.clone() });
+        }
+        self.cfg.whitelist.retain(|w| !entries.contains(w));
+        self.replan();
+        if entries.is_empty() {
+            return Outcome::Toast(format!("{exe} isn't kept any more"));
+        }
+        Outcome::App(AppCmd::StopKeeping { exe, entries })
+    }
+
     fn group(&self, row: usize) -> Option<&Group> {
         self.shown.get(row).and_then(|&i| self.groups.get(i))
     }
 }
 
+/// Whether a whitelist entry is a wildcard or a folder, which may keep other apps as well.
+fn covers_more(entry: &str) -> bool {
+    let is_path = entry.contains(['/', '\\']);
+    let is_program = [".app", ".exe"].iter().any(|ext| entry.trim_end_matches('/').to_lowercase().ends_with(ext));
+    entry.contains(['*', '?']) || (is_path && !is_program)
+}
+
 fn nice(exe: &str) -> String {
-    exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe).to_owned()
+    wording::program_name(exe).to_owned()
 }
 
 fn plural(n: usize) -> &'static str {
@@ -161,7 +188,11 @@ impl View for CloseAppsView {
     fn detail(&mut self, _ctx: &ViewCtx, index: usize) -> Option<Detail> {
         let g = self.group(index)?;
         let status = match &g.kept {
-            None => "Will be asked to close (like clicking ✕), then ended after 2 seconds if it hasn't.".to_owned(),
+            None => per_os!(
+                win: "Will be asked to close (like clicking ✕), then ended after 2 seconds if it hasn't.",
+                mac: "Will be asked to quit (like ⌘Q). An app with unsaved work can still ask you to save, and is never forced.",
+            )
+            .to_owned(),
             Some(r) => format!("Kept: {r}."),
         };
         let whitelist = if self.cfg.whitelist.is_empty() { "empty".to_owned() } else { self.cfg.whitelist.join(", ") };
@@ -173,7 +204,10 @@ impl View for CloseAppsView {
             ("Window".to_owned(), if g.has_window { "visible" } else { "none" }.to_owned()),
         ];
         Some(Detail {
-            body: DetailBody::Text(format!("{status}\n\nWindows, drivers, elevated apps and Sauron itself are never closed. Always kept (Settings → Gaming): {whitelist}.")),
+            body: DetailBody::Text(format!(
+                "{status}\n\n{} Always kept (Settings → Gaming): {whitelist}.",
+                per_os!(win: "Windows, drivers, elevated apps and Sauron itself are never closed.", mac: "macOS itself, Finder, menu bar apps and Sauron are never closed.")
+            )),
             metadata,
         })
     }
@@ -219,12 +253,10 @@ impl View for CloseAppsView {
                 self.cfg.whitelist.push(exe.clone());
             }
             self.replan();
-            return Outcome::App(AppCmd::GamingWhitelist { exe, keep: true });
+            return Outcome::App(AppCmd::AlwaysKeep(exe));
         }
         if label.starts_with("Remove ") {
-            self.cfg.whitelist.retain(|w| !w.eq_ignore_ascii_case(&exe));
-            self.replan();
-            return Outcome::App(AppCmd::GamingWhitelist { exe, keep: false });
+            return self.stop_keeping(exe);
         }
         Outcome::Stay
     }
@@ -236,6 +268,21 @@ impl View for CloseAppsView {
             "Reading processes…".into()
         } else {
             "Nothing to close: everything running is protected, whitelisted or in front".into()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::covers_more;
+
+    #[test]
+    fn wildcards_and_folders_cover_more_than_one_app() {
+        for entry in ["Spot*", "/Applications/Games/**", "~/Games", r"C:\Games\**", "/usr/local/bin/tool"] {
+            assert!(covers_more(entry), "{entry}");
+        }
+        for entry in ["Spotify", "com.spotify.client", "/Applications/Spotify.app", "/Applications/Spotify.app/", "steam.exe", r"C:\Steam\steam.exe"] {
+            assert!(!covers_more(entry), "{entry}");
         }
     }
 }

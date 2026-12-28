@@ -93,7 +93,10 @@ pub enum GamingCmd {
 pub enum DesktopCmd {
     Next,
     Previous,
+    /// macOS offers no way to add or remove Spaces.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     New,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Close,
 }
 
@@ -121,6 +124,8 @@ pub enum Action {
     LaunchApp(String),
     RunAsAdmin(String),
     Open(String),
+    /// Open a script in an editor, never run it.
+    Edit(String),
     Reveal(String),
     Copy(String),
     SetQuery(String),
@@ -134,8 +139,8 @@ pub struct ActionEntry {
     pub label: String,
     pub action: Action,
     pub destructive: bool,
-    /// Housekeeping (favourites, aliases, hotkeys…): listed under Ctrl+K but never
-    /// promoted to the Ctrl+↵ secondary action.
+    /// Housekeeping (favourites, aliases, hotkeys…): listed under Ctrl+K (Cmd+K) but never
+    /// promoted to the Ctrl+↵ (Cmd+↵) secondary action.
     pub meta: bool,
 }
 
@@ -165,7 +170,7 @@ pub struct Item {
     pub alias: Option<String>,
     /// `[0]` runs on Enter, `[1]` on Ctrl+Enter; all appear in the action panel.
     pub actions: Vec<ActionEntry>,
-    /// Requires a second Enter (shut down, empty recycle binâ€¦).
+    /// Requires a second Enter (shut down, empty recycle bin…).
     pub confirm: bool,
     /// Pinned by the user (shown first in the empty-search list).
     pub favorite: bool,
@@ -303,7 +308,7 @@ mod tests {
     use super::*;
 
     fn item(id: &str, title: &str) -> Item {
-        Item::new(id, title, Kind::App, Icon::Glyph("â€¢", Tone::Steel))
+        Item::new(id, title, Kind::App, Icon::Glyph("•", Tone::Steel))
     }
 
     #[test]

@@ -38,7 +38,7 @@ impl Default for Timeouts {
     }
 }
 
-/// Looks up the API key for a provider. The default reads Windows Credential Manager.
+/// Looks up the API key for a provider. The default reads the system's credential store.
 type KeyResolver = Arc<dyn Fn(&ProviderConfig) -> Result<Option<String>> + Send + Sync>;
 type Waker = Arc<dyn Fn() + Send + Sync>;
 
@@ -88,8 +88,8 @@ impl Default for AiClient {
 }
 
 impl AiClient {
-    /// A client for these providers, reading keys from Windows Credential Manager
-    /// ([`secrets::get_key`]). Ollama never looks up a key.
+    /// A client for these providers, reading keys from Windows Credential Manager or the macOS
+    /// Keychain ([`secrets::get_key`]). Ollama never looks up a key.
     pub fn new(providers: Vec<ProviderConfig>) -> Self {
         let keys: KeyResolver =
             Arc::new(|cfg: &ProviderConfig| if cfg.kind.uses_key() { secrets::get_key(&cfg.id) } else { Ok(None) });
@@ -97,7 +97,8 @@ impl AiClient {
     }
 
     /// Replaces the key lookup (e.g. environment variables in development, or fixed keys in tests).
-    /// Returning `Ok(None)` means "no key".
+    /// Returning `Ok(None)` means "no key". An error ends the request, unless the provider's key is
+    /// optional: then it is sent without one, and the error is reported if the server refuses that.
     pub fn with_key_resolver<F>(self, resolver: F) -> Self
     where
         F: Fn(&ProviderConfig) -> Result<Option<String>> + Send + Sync + 'static,
@@ -177,7 +178,7 @@ impl AiClient {
                         Some(id) => format!("{base}?limit=1000&after_id={id}"),
                         None => format!("{base}?limit=1000"),
                     };
-                    let (page, more, last) = anthropic::parse_models_page(&get_text(&cfg, &t, &url, key.as_deref())?)?;
+                    let (page, more, last) = anthropic::parse_models_page(&get_text(&cfg, &t, &url, &key)?)?;
                     all.extend(page);
                     match last {
                         Some(last) if more => after = Some(last),
@@ -186,8 +187,8 @@ impl AiClient {
                 }
                 all
             }
-            ProviderKind::Ollama => openai::parse_ollama_tags(&get_text(&cfg, &t, &base, key.as_deref())?)?,
-            kind => openai::parse_models(kind, &get_text(&cfg, &t, &base, key.as_deref())?)?,
+            ProviderKind::Ollama => openai::parse_ollama_tags(&get_text(&cfg, &t, &base, &key)?)?,
+            kind => openai::parse_models(kind, &get_text(&cfg, &t, &base, &key)?)?,
         };
         log::info!("ai: {} listed {} models in {} ms", cfg.id, models.len(), started.elapsed().as_millis());
         Ok(models)
@@ -201,14 +202,12 @@ impl AiClient {
         let key = lookup_key(&cfg, &keys)?;
         let started = Instant::now();
         let result = match cfg.kind {
-            ProviderKind::Anthropic => {
-                get_text(&cfg, &t, &format!("{}?limit=1", cfg.models_url()?), key.as_deref()).map(drop)
-            }
+            ProviderKind::Anthropic => get_text(&cfg, &t, &format!("{}?limit=1", cfg.models_url()?), &key).map(drop),
             ProviderKind::OpenRouter => {
-                get_text(&cfg, &t, &format!("{}/key", cfg.effective_base_url()?), key.as_deref()).map(drop)
+                get_text(&cfg, &t, &format!("{}/key", cfg.effective_base_url()?), &key).map(drop)
             }
             ProviderKind::Ollama => {
-                let installed = openai::parse_ollama_tags(&get_text(&cfg, &t, &cfg.models_url()?, None)?)?;
+                let installed = openai::parse_ollama_tags(&get_text(&cfg, &t, &cfg.models_url()?, &Key::default())?)?;
                 let model = cfg.resolve_model(None)?;
                 if openai::ollama_has_model(&installed, &model) {
                     Ok(())
@@ -219,7 +218,7 @@ impl AiClient {
                 }
             }
             ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => {
-                get_text(&cfg, &t, &cfg.models_url()?, key.as_deref()).map(drop)
+                get_text(&cfg, &t, &cfg.models_url()?, &key).map(drop)
             }
         };
         match &result {
@@ -273,31 +272,56 @@ impl AiClient {
     }
 }
 
-/// Resolves the key, enforcing [`KeyRequirement::Required`].
-fn lookup_key(cfg: &ProviderConfig, keys: &KeyResolver) -> Result<Option<String>> {
+/// What the key lookup for a request found. Not `Debug`, so that a key can't end up in a log.
+#[derive(Default)]
+struct Key {
+    value: Option<String>,
+    /// Why the lookup failed, for a provider that may work without a key.
+    unread: Option<Error>,
+}
+
+impl Key {
+    fn as_deref(&self) -> Option<&str> {
+        self.value.as_deref()
+    }
+
+    /// The error to show for a failed request. If the server wants a key and we sent none because it
+    /// couldn't be read (the user said no to the Keychain, say), then that is the problem, not the key.
+    fn explain(&self, e: Error) -> Error {
+        match (&self.unread, &e) {
+            (Some(why), Error::Auth { .. }) => why.clone(),
+            _ => e,
+        }
+    }
+}
+
+/// Resolves the key, enforcing [`KeyRequirement::Required`]. Where a key is optional, a failed lookup
+/// isn't fatal (many local servers ignore the key); it is reported if the server turns us away.
+fn lookup_key(cfg: &ProviderConfig, keys: &KeyResolver) -> Result<Key> {
     let required = cfg.kind.key_requirement() == KeyRequirement::Required;
-    let key = match keys(cfg) {
-        Ok(k) => k.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()),
+    let (value, unread) = match keys(cfg) {
+        Ok(k) => (k.map(|k| k.trim().to_owned()).filter(|k| !k.is_empty()), None),
         Err(e) if !required => {
             log::warn!("ai: key lookup for {} failed ({}); continuing without a key", cfg.id, e.kind_name());
-            None
+            (None, Some(e))
         }
         Err(e) => return Err(e),
     };
-    if key.is_none() && required {
+    if value.is_none() && required {
         return Err(Error::MissingKey {
             provider_id: cfg.id.clone(),
             message: format!("No API key for {}. Add one in Settings → AI.", cfg.display_name),
         });
     }
-    Ok(key)
+    Ok(Key { value, unread })
 }
 
 /// GET returning the body text (non-2xx mapped to errors).
-fn get_text(cfg: &ProviderConfig, t: &Timeouts, url: &str, key: Option<&str>) -> Result<String> {
+fn get_text(cfg: &ProviderConfig, t: &Timeouts, url: &str, key: &Key) -> Result<String> {
     let agent = http::agent(cfg, t, Mode::Request);
-    let req = HttpRequest { url: url.to_owned(), headers: http::headers(cfg, key, Mode::Request, false), body: None };
-    let response = http::send(&agent, &req, cfg, None, t, &|| false)?;
+    let headers = http::headers(cfg, key.as_deref(), Mode::Request, false);
+    let req = HttpRequest { url: url.to_owned(), headers, body: None };
+    let response = http::send(&agent, &req, cfg, None, t, &|| false).map_err(|e| key.explain(e))?;
     let mut body = response.into_body();
     body.with_config().limit(MODEL_LIST_LIMIT).read_to_string().map_err(|e| http::transport_error(cfg, t, &e))
 }
@@ -579,7 +603,8 @@ fn stream_body(
         return Err(Error::Cancelled);
     }
     let started = Instant::now();
-    let response = http::send(&agent, &http_req, cfg, Some(&model), t, &|| cancel.is_cancelled())?;
+    let response =
+        http::send(&agent, &http_req, cfg, Some(&model), t, &|| cancel.is_cancelled()).map_err(|e| key.explain(e))?;
     log::info!("ai: {} {model} HTTP {} after {} ms", cfg.id, response.status().as_u16(), started.elapsed().as_millis());
 
     let mut reader = response.into_body().into_reader();
@@ -659,7 +684,23 @@ mod tests {
         let (cfg, _, keys) = client.snapshot("a").unwrap();
         assert!(matches!(lookup_key(&cfg, &keys), Err(Error::Secrets(_))));
         let (cfg, _, keys) = client.snapshot("c").unwrap();
-        assert_eq!(lookup_key(&cfg, &keys).unwrap(), None);
+        let key = lookup_key(&cfg, &keys).unwrap();
+        assert_eq!(key.as_deref(), None);
+        assert_eq!(key.unread, Some(Error::Secrets("vault locked".into())));
+    }
+
+    #[test]
+    fn an_unread_key_explains_only_refusals() {
+        let refused = |status| Error::Auth { status, message: "rejected the API key".into() };
+        let locked = Error::Secrets("vault locked".into());
+        let unread = Key { value: None, unread: Some(locked.clone()) };
+        assert_eq!(unread.explain(refused(401)), locked);
+        assert_eq!(unread.explain(refused(403)), locked);
+        assert_eq!(unread.explain(Error::Cancelled), Error::Cancelled);
+        assert_eq!(unread.explain(Error::NotFound("model".into())), Error::NotFound("model".into()));
+        for value in [None, Some("sk".to_owned())] {
+            assert_eq!(Key { value, unread: None }.explain(refused(401)), refused(401));
+        }
     }
 
     #[test]

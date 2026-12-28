@@ -1,6 +1,7 @@
 //! Provider configuration: which APIs Sauron can talk to and where they live.
 
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 
@@ -136,10 +137,10 @@ impl fmt::Display for ProviderKind {
 }
 
 /// One configured provider. Lives in the app's config file; **never** holds a key
-/// (keys are in Windows Credential Manager, see [`crate::secrets`]).
+/// (keys are in Windows Credential Manager or the macOS Keychain, see [`crate::secrets`]).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderConfig {
-    /// Stable id, also the Credential Manager target suffix (`Sauron/ai/<id>`).
+    /// Stable id, also the end of the key's name in the credential store (`Sauron/ai/<id>`).
     pub id: String,
     /// Wire protocol.
     pub kind: ProviderKind,
@@ -252,11 +253,46 @@ impl ProviderConfig {
         }
     }
 
+    /// Host of the base URL; an IPv6 address keeps its brackets.
+    fn host(&self) -> String {
+        let hp = self.host_port();
+        hp.rsplit_once(':').map(|(h, _)| h.to_owned()).unwrap_or(hp)
+    }
+
     /// Whether the base URL points at this machine (no proxy, friendlier errors).
     pub(crate) fn is_local(&self) -> bool {
-        let hp = self.host_port();
-        let host = hp.rsplit_once(':').map(|(h, _)| h).unwrap_or(&hp);
-        matches!(host, "localhost" | "[::1]") || host.starts_with("127.")
+        let host = self.host();
+        matches!(host.as_str(), "localhost" | "[::1]") || host.starts_with("127.")
+    }
+
+    /// The host in lower case, without an IPv6 address's brackets or a name's closing dot.
+    fn plain_host(&self) -> String {
+        self.host().trim_matches(['[', ']']).trim_end_matches('.').to_ascii_lowercase()
+    }
+
+    /// Whether the base URL points at another machine on the local network, such as an Ollama
+    /// server at home. macOS lets the user refuse an app access to those.
+    ///
+    /// `None` if the host doesn't tell: a router's own names (`nas.fritz.box`, `gpu.home.arpa`) look
+    /// like any other, and some networks give their computers public addresses.
+    pub(crate) fn is_on_local_network(&self) -> Option<bool> {
+        let is_provider_default = self.base_url.as_deref().is_none_or(|url| url.trim().is_empty());
+        if self.is_local() || is_provider_default {
+            return Some(false);
+        }
+        let host = self.plain_host();
+        let certainly = match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local(),
+            Ok(IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local(),
+            // A Bonjour name, or a bare one that the router or a search domain completes.
+            Err(_) => self.has_bonjour_name() || !host.contains('.'),
+        };
+        certainly.then_some(true)
+    }
+
+    /// Whether the host is a Bonjour name (`Studio.local`), which only the local network can look up.
+    pub(crate) fn has_bonjour_name(&self) -> bool {
+        self.plain_host().ends_with(".local")
     }
 
     /// Model to use for a request: the request's (if non-empty) or the default.
@@ -338,6 +374,53 @@ mod tests {
         assert_eq!(cfg(ProviderKind::OpenAiCompatible, Some("http://127.0.0.1:8080/v1")).host_port(), "127.0.0.1:8080");
         assert!(cfg(ProviderKind::OpenAiCompatible, Some("http://127.0.0.1:8080/v1")).is_local());
         assert_eq!(cfg(ProviderKind::OpenAiCompatible, Some("http://u:p@gpu-box/v1")).host_port(), "gpu-box:80");
+    }
+
+    #[test]
+    fn local_network_hosts() {
+        let on_network = |base: &str| cfg(ProviderKind::Ollama, Some(base)).is_on_local_network();
+        for lan in [
+            "http://192.168.1.20:11434",
+            "http://10.0.0.5",
+            "http://172.16.4.1:8080/v1",
+            "http://169.254.10.1",
+            "http://gpu-box:11434",
+            "http://Studio.local:11434",
+            "http://Studio.local.:11434",
+            "http://[fe80::1]:11434",
+            "http://[fd12:3456::1]",
+        ] {
+            assert_eq!(on_network(lan), Some(true), "{lan}");
+        }
+        for this_computer in ["http://localhost:11434", "http://127.0.0.1:11434", "http://[::1]:11434"] {
+            assert_eq!(on_network(this_computer), Some(false), "{this_computer}");
+        }
+        for unclear in [
+            "http://ollama.lan:11434",
+            "http://nas.fritz.box:11434",
+            "http://gpu.home.arpa",
+            "https://api.example.com/v1",
+            "http://8.8.8.8",
+            "http://172.32.0.1",
+            "http://[2606:4700::1111]",
+        ] {
+            assert_eq!(on_network(unclear), None, "{unclear}");
+        }
+        for provider in default_providers() {
+            assert_eq!(provider.is_on_local_network(), Some(false), "{}", provider.id);
+        }
+        assert_eq!(cfg(ProviderKind::OpenAi, Some("  ")).is_on_local_network(), Some(false));
+    }
+
+    #[test]
+    fn bonjour_names() {
+        let bonjour = |base: &str| cfg(ProviderKind::Ollama, Some(base)).has_bonjour_name();
+        for name in ["http://Studio.local:11434", "http://studio.LOCAL.", "https://u:p@a.b.local/v1"] {
+            assert!(bonjour(name), "{name}");
+        }
+        for other in ["http://gpu-box:11434", "http://local", "http://studio.local.lan", "http://192.168.1.20"] {
+            assert!(!bonjour(other), "{other}");
+        }
     }
 
     #[test]

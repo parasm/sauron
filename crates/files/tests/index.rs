@@ -26,6 +26,13 @@ fn config(root: &Path) -> FileIndexConfig {
     }
 }
 
+/// The index as the app starts it, except that nobody's home folder is involved: spawning an index also
+/// asks for the recently used files in there, and what the user has been working on is no business of
+/// a test.
+fn spawn(config: FileIndexConfig) -> FileIndex {
+    FileIndex::spawn_with_home(config, &std::env::temp_dir().join("sauron-files-tests-no-home"))
+}
+
 /// Polls until `pred` holds or `timeout` passes; returns whether it held.
 fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     let start = Instant::now();
@@ -74,7 +81,7 @@ fn sample_tree(root: &Path) {
 fn scans_searches_and_reports_status() {
     let t = tempfile::tempdir().unwrap();
     sample_tree(t.path());
-    let index = FileIndex::spawn(config(t.path()));
+    let index = spawn(config(t.path()));
     wait_scanned(&index);
 
     let status = index.status();
@@ -91,7 +98,9 @@ fn scans_searches_and_reports_status() {
     assert!(!hits[0].is_dir);
     assert_eq!(hits[0].size, Some(1));
     assert!(hits[0].modified.is_some());
-    assert!(hits[0].parent_display.ends_with(r"\Documents\Work"));
+    let folder = if cfg!(windows) { r"\Documents\Work" } else { "/Documents/Work" };
+    assert!(hits[0].parent_display.ends_with(folder));
+    assert_eq!(status.locked, Vec::new(), "nothing in a temporary folder needs a permission");
     assert!(!hits[0].highlights.is_empty());
 
     let hits = index.search("main", 10);
@@ -114,7 +123,7 @@ fn scans_searches_and_reports_status() {
 fn watcher_applies_creates_renames_and_deletes() {
     let t = tempfile::tempdir().unwrap();
     sample_tree(t.path());
-    let index = FileIndex::spawn(config(t.path()));
+    let index = spawn(config(t.path()));
     wait_scanned(&index);
     let g0 = index.generation();
     let timeout = Duration::from_secs(6);
@@ -123,7 +132,8 @@ fn watcher_applies_creates_renames_and_deletes() {
     let created = t.path().join("Documents").join("Zebra Plan.docx");
     fs::write(&created, b"x").unwrap();
     assert!(wait_for(timeout, || has_path(&index.search("zebra", 5), &created)), "create not seen");
-    assert!(index.generation() > g0);
+    // It goes up when the whole batch of changes is in, a moment after the first one can be found.
+    assert!(wait_for(timeout, || index.generation() > g0), "generation not bumped");
 
     // Rename it.
     let renamed = t.path().join("Documents").join("Yak Plan.docx");
@@ -148,13 +158,54 @@ fn watcher_applies_creates_renames_and_deletes() {
     // Ignored locations stay out even when they change.
     mk(t.path(), "proj/sauron/node_modules/fresh/index.js");
     mk(t.path(), "proj/other/.git/config");
+    let other = t.path().join("proj").join("other");
     std::thread::sleep(Duration::from_millis(1200));
+    assert!(wait_for(timeout, || has_path(&index.search("other", 5), &other)));
     assert!(index.search("fresh", 5).is_empty());
     assert!(index.search("config", 5).is_empty());
-    assert!(has_path(&index.search("other", 5), &t.path().join("proj").join("other")));
 
     let n = index.status().entries;
     assert_eq!(n, 13, "{:?}", index.status()); // 12 + proj/other
+    index.shutdown();
+}
+
+/// Rules with a slash are relative to the root, also for what the watcher reports.
+#[test]
+fn new_folders_are_ignored_by_rules_with_a_slash() {
+    let t = tempfile::tempdir().unwrap();
+    mk(t.path(), "Downloads/first.zip");
+    mk(t.path(), "go/bin/tool");
+    let mut cfg = config(t.path());
+    cfg.extra_ignores = vec!["Downloads/old/".into(), "/Videos/raw/".into()];
+    let index = spawn(cfg);
+    wait_scanned(&index);
+    assert_eq!(index.status().entries, 5);
+
+    // In a folder that is known, in one that is new, and the way `go get` does it.
+    for i in 0..20 {
+        mk(t.path(), &format!("Downloads/old/stale{i}.zip"));
+        mk(t.path(), &format!("Videos/raw/stale{i}.mp4"));
+        if cfg!(target_os = "macos") {
+            mk(t.path(), &format!("go/pkg/mod/stale{i}/stale.go"));
+        }
+    }
+    mk(t.path(), "Downloads/fresh.zip");
+    mk(t.path(), "Videos/fresh.mp4");
+    // Changes are applied in batches. When the second marker is there, the first one's batch is done.
+    for marker in ["marker one.txt", "marker two.txt"] {
+        mk(t.path(), marker);
+        assert!(wait_for(Duration::from_secs(8), || index.search(marker, 5).len() == 1), "{marker} not seen");
+    }
+    assert_eq!(index.search("fresh", 5).len(), 2);
+    assert_eq!(index.search("stale", 100), Vec::new());
+    // The two markers, the two fresh files and Videos.
+    assert_eq!(index.status().entries, 10, "{:?}", index.status());
+
+    // The live index is what a scan finds.
+    let g = index.generation();
+    index.rescan();
+    assert!(wait_for(Duration::from_secs(10), || index.generation() > g && !index.status().indexing));
+    assert_eq!(index.status().entries, 10);
     index.shutdown();
 }
 
@@ -163,7 +214,7 @@ fn rescan_and_set_config() {
     let t = tempfile::tempdir().unwrap();
     sample_tree(t.path());
     mk(t.path(), "logs/today.log");
-    let index = FileIndex::spawn(config(t.path()));
+    let index = spawn(config(t.path()));
     wait_scanned(&index);
     assert_eq!(index.search("today.log", 5).len(), 1);
 
@@ -203,7 +254,7 @@ fn cache_round_trip_through_the_handle() {
     let mut cfg = config(t.path());
     cfg.cache_dir = Some(cache.path().to_path_buf());
 
-    let index = FileIndex::spawn(cfg.clone());
+    let index = spawn(cfg.clone());
     wait_scanned(&index);
     index.shutdown();
     let file = cache.path().join("files-index.bin");
@@ -211,7 +262,7 @@ fn cache_round_trip_through_the_handle() {
     assert!(len > 64);
 
     // Second start: results are available (from cache first, then the fresh scan).
-    let index = FileIndex::spawn(cfg.clone());
+    let index = spawn(cfg.clone());
     assert!(wait_for(Duration::from_secs(5), || index.search("budget", 5).len() == 1));
     wait_scanned(&index);
     assert_eq!(index.status().entries, 12);
@@ -219,7 +270,7 @@ fn cache_round_trip_through_the_handle() {
 
     // A corrupt cache is ignored and rewritten.
     fs::write(&file, b"garbage").unwrap();
-    let index = FileIndex::spawn(cfg);
+    let index = spawn(cfg);
     wait_scanned(&index);
     assert_eq!(index.search("budget", 5).len(), 1);
     index.shutdown();
@@ -229,7 +280,7 @@ fn cache_round_trip_through_the_handle() {
 #[test]
 fn recent_is_non_blocking() {
     let t = tempfile::tempdir().unwrap();
-    let index = FileIndex::spawn(config(t.path()));
+    let index = spawn(config(t.path()));
     let start = Instant::now();
     let _ = index.recent(10);
     assert!(start.elapsed() < Duration::from_millis(50));
@@ -245,11 +296,157 @@ fn recent_is_non_blocking() {
     index.shutdown();
 }
 
+/// What is different about macOS file systems, seen through the live index.
+#[cfg(target_os = "macos")]
+mod macos {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    const TIMEOUT: Duration = Duration::from_secs(8);
+
+    /// The paths found for a query, sorted.
+    fn found(index: &FileIndex, query: &str) -> Vec<PathBuf> {
+        let mut paths: Vec<_> = index.search(query, 50).into_iter().map(|h| h.path).collect();
+        paths.sort();
+        paths
+    }
+
+    #[test]
+    fn packages_stay_single_entries_when_they_change() {
+        let t = tempfile::tempdir().unwrap();
+        mk(t.path(), "Trip.photoslibrary/originals/beach.jpg");
+        let index = spawn(config(t.path()));
+        wait_scanned(&index);
+        let hits = index.search("trip", 5);
+        assert_eq!((hits.len(), hits[0].is_dir, hits[0].size), (1, false, None));
+        assert!(index.search("beach", 5).is_empty());
+
+        // An app appears, and something is written into both packages.
+        mk(t.path(), "Fresh.app/Contents/MacOS/engine");
+        mk(t.path(), "Trip.photoslibrary/originals/harbour.jpg");
+        let app = t.path().join("Fresh.app");
+        assert!(wait_for(TIMEOUT, || found(&index, "fresh") == [app.clone()]), "new package not seen");
+        mk(t.path(), "last.txt");
+        assert!(wait_for(TIMEOUT, || index.search("last.txt", 5).len() == 1));
+        assert!(index.search("engine", 5).is_empty() && index.search("harbour", 5).is_empty());
+        assert_eq!(index.status().entries, 3);
+
+        // And is deleted again.
+        fs::remove_dir_all(&app).unwrap();
+        assert!(wait_for(TIMEOUT, || index.search("fresh", 5).is_empty()), "deleted package still there");
+        index.shutdown();
+    }
+
+    #[test]
+    fn accents_match_in_both_encodings_live() {
+        let t = tempfile::tempdir().unwrap();
+        let (composed, decomposed) = ("caf\u{e9}", "cafe\u{301}");
+        let old = t.path().join(format!("{decomposed} old.txt"));
+        fs::write(&old, b"x").unwrap();
+        let index = spawn(config(t.path()));
+        wait_scanned(&index);
+        let new = t.path().join(format!("{composed} new.txt"));
+        fs::write(&new, b"x").unwrap();
+        let mut both = vec![old.clone(), new.clone()];
+        both.sort();
+        for query in [composed, decomposed] {
+            assert!(wait_for(TIMEOUT, || found(&index, query) == both), "{query:?}: {:?}", found(&index, query));
+        }
+        assert!(index.search(composed, 5).iter().all(|h| h.name.starts_with(composed)), "shown composed");
+
+        // Renamed to the other encoding of the same name: still one file, and its path is exact.
+        let renamed = t.path().join(format!("{composed} old.txt"));
+        fs::rename(&old, &renamed).unwrap();
+        assert!(wait_for(TIMEOUT, || found(&index, "old") == [renamed.clone()]), "{:?}", found(&index, "old"));
+        assert_eq!(index.status().entries, 2);
+        fs::remove_file(&renamed).unwrap();
+        assert!(wait_for(TIMEOUT, || index.search("old", 5).is_empty()), "deleted under the other name");
+        index.shutdown();
+    }
+
+    #[test]
+    fn case_only_renames_and_the_hidden_flag() {
+        let t = tempfile::tempdir().unwrap();
+        mk(t.path(), "Notes/readme.txt");
+        mk(t.path(), "secret.txt");
+        let index = spawn(config(t.path()));
+        wait_scanned(&index);
+        fs::rename(t.path().join("Notes"), t.path().join("NOTES")).unwrap();
+        let shouting = t.path().join("NOTES/readme.txt");
+        assert!(wait_for(TIMEOUT, || found(&index, "readme") == [shouting.clone()]), "{:?}", found(&index, "readme"));
+        assert_eq!(found(&index, "notes/").len(), 1);
+
+        let chflags = |flag: &str| {
+            let file = t.path().join("secret.txt");
+            assert!(Command::new("/usr/bin/chflags").arg(flag).arg(file).status().unwrap().success());
+        };
+        chflags("hidden");
+        assert!(wait_for(TIMEOUT, || index.search("secret", 5).is_empty()), "hidden in the Finder");
+        chflags("nohidden");
+        assert!(wait_for(TIMEOUT, || index.search("secret", 5).len() == 1), "and shown again");
+        index.shutdown();
+    }
+
+    /// FSEvents reports real paths; the index must recognise them under the name of the root.
+    #[test]
+    fn a_root_that_is_a_link_is_watched() {
+        let t = tempfile::tempdir().unwrap();
+        mk(t.path(), "real/folder/first.txt");
+        let root = t.path().join("link");
+        symlink("real", &root).unwrap();
+        let index = spawn(config(&root));
+        wait_scanned(&index);
+        assert_eq!(found(&index, "first"), [root.join("folder/first.txt")]);
+        mk(t.path(), "real/folder/second.txt");
+        assert!(wait_for(TIMEOUT, || found(&index, "second") == [root.join("folder/second.txt")]));
+        index.shutdown();
+    }
+
+    /// A cloud service is set up while the index is running. Its folder is one that macOS guards.
+    #[test]
+    fn a_new_cloud_service_is_indexed_with_consent() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path();
+        mk(home, "Projects/plan.txt");
+        fs::create_dir_all(home.join("Library/CloudStorage")).unwrap();
+        let index = FileIndex::spawn_with_home(FileIndexConfig { protected_folders: true, ..config(home) }, home);
+        wait_scanned(&index);
+        assert_eq!(index.status().roots, [home.to_path_buf(), home.join("Library/CloudStorage")]);
+        mk(home, "Library/CloudStorage/Dropbox/Work/budget.xlsx");
+        let budget = home.join("Library/CloudStorage/Dropbox/Work/budget.xlsx");
+        assert!(wait_for(Duration::from_secs(15), || found(&index, "budget") == [budget.clone()]), "{:?}", index.status());
+        assert_eq!(index.status().locked, Vec::new());
+        // From now on it is a folder like any other.
+        mk(home, "Library/CloudStorage/Dropbox/Work/forecast.xlsx");
+        assert!(wait_for(TIMEOUT, || index.search("forecast", 5).len() == 1));
+        index.shutdown();
+    }
+
+    #[test]
+    fn a_root_that_is_replaced_is_found_again() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("root");
+        mk(&root, "before.txt");
+        let index = spawn(config(&root));
+        wait_scanned(&index);
+        assert_eq!(index.search("before", 5).len(), 1);
+        fs::rename(&root, t.path().join("moved")).unwrap();
+        mk(&root, "after.txt");
+        let patience = Duration::from_secs(15);
+        assert!(wait_for(patience, || index.search("after", 5).len() == 1 && index.search("before", 5).is_empty()));
+        // The new folder is being watched.
+        mk(&root, "later.txt");
+        assert!(wait_for(TIMEOUT, || index.search("later", 5).len() == 1), "blind after the root was replaced");
+        index.shutdown();
+    }
+}
+
 /// Indexes the real user profile (read-only; names and metadata only) and prints
-/// aggregate numbers. Run with:
+/// aggregate numbers. On macOS folders that need a permission stay closed. Run with:
 /// `cargo test --release --manifest-path crates/files/Cargo.toml --test index -- --ignored --nocapture real_profile`
 #[test]
-#[ignore = "indexes the real %USERPROFILE%; slow and machine-specific"]
+#[ignore = "indexes the real home folder; slow and machine-specific"]
 fn real_profile_index_timing() {
     let before = sauron_files::working_set_bytes().unwrap_or(0);
     let start = Instant::now();
@@ -269,6 +466,7 @@ fn real_profile_index_timing() {
     println!("working set delta: ~{} MB (before {} MB, after {} MB)",
         after.saturating_sub(before) / (1024 * 1024), before / (1024 * 1024), after / (1024 * 1024));
     println!("error: {:?}", status.error);
+    println!("closed folders: {}", status.locked.len());
     for q in ["r", "rep", "report", "cargo.toml", "src main", "docs/", "sauron src", ".gitignore"] {
         let mut best = Duration::MAX;
         let mut n = 0;

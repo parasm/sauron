@@ -8,18 +8,24 @@ use sauron_launchables::games::Game;
 use sauron_launchables::scripts::{Discovery, InlineOutput, OutputMode, ScriptCommand, ScriptIcon};
 
 use crate::config::Config;
-use crate::platform::{self, paths};
+use crate::platform::wording::per_os;
+use crate::platform::{self, paths, wording};
 use crate::providers::apps::IndexMsg;
 use crate::search::{Action, ActionEntry, Icon, Item, Kind, Tone};
 
+/// What a scan found. Scripts and games arrive one after the other.
 pub struct Discovered {
-    pub scripts: Discovery,
-    pub games: Vec<Game>,
+    pub scripts: Option<Discovery>,
+    pub games: Option<Vec<Game>>,
     /// Icons for games (by game id) and scripts with file icons (by script id).
     pub icons: Vec<(String, egui::ColorImage)>,
 }
 
-const SAMPLE_SCRIPT: &str = r#"# A Sauron script command. Any .ps1/.bat/.cmd/.py/.js/.sh in this folder
+/// The sample written on first use: (file name, contents).
+#[cfg(windows)]
+const SAMPLE_SCRIPT: (&str, &str) = (
+    "hello.ps1",
+    r#"# A Sauron script command. Any .ps1/.bat/.cmd/.py/.js/.sh in this folder
 # with these comments becomes a command in the Eye (Raycast's format).
 # @raycast.schemaVersion 1
 # @raycast.title Hello from Sauron
@@ -30,7 +36,24 @@ const SAMPLE_SCRIPT: &str = r#"# A Sauron script command. Any .ps1/.bat/.cmd/.py
 # @raycast.argument1 {"type":"text","placeholder":"your name","optional":true}
 param([string]$Name = "friend")
 "Hello, $Name! Edit me in $PSCommandPath"
-"#;
+"#,
+);
+#[cfg(target_os = "macos")]
+const SAMPLE_SCRIPT: (&str, &str) = (
+    "hello.sh",
+    r#"#!/bin/bash
+# A Sauron script command. Any .sh/.py/.js/.rb/.swift/.applescript in this folder
+# with these comments becomes a command in the Eye (Raycast's format).
+# @raycast.schemaVersion 1
+# @raycast.title Hello from Sauron
+# @raycast.mode compact
+# @raycast.icon 👁
+# @raycast.packageName Sauron
+# @raycast.description Shows how script commands work
+# @raycast.argument1 {"type":"text","placeholder":"your name","optional":true}
+echo "Hello, ${1:-friend}! Edit me in $0"
+"#,
+);
 
 /// Script folders from config; the default folder is created with a sample on first use.
 pub fn script_dirs(cfg: &Config) -> Vec<PathBuf> {
@@ -42,33 +65,32 @@ pub fn script_dirs(cfg: &Config) -> Vec<PathBuf> {
         if let Err(e) = std::fs::create_dir_all(&dir) {
             log::warn!("scripts dir: {e}");
         } else {
-            let _ = std::fs::write(dir.join("hello.ps1"), SAMPLE_SCRIPT);
+            let path = dir.join(SAMPLE_SCRIPT.0);
+            let _ = std::fs::write(&path, SAMPLE_SCRIPT.1);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755));
+            }
         }
     }
     vec![dir]
 }
 
 /// Discovers scripts and games on a worker thread and streams the result + icons.
-pub fn spawn_discovery(ctx: egui::Context, tx: Sender<IndexMsg>, dirs: Vec<PathBuf>, enabled_scripts: bool, have_icons: HashSet<String>) {
+pub fn spawn_discovery(ctx: egui::Context, tx: Sender<IndexMsg>, cfg: &Config, have_icons: HashSet<String>) {
+    let dirs = script_dirs(cfg);
+    let enabled_scripts = cfg.scripts.enabled;
+    let games_on_all_disks = per_os!(win: true, mac: cfg.gaming.games_on_all_disks);
     let _ = std::thread::Builder::new().name("sauron-launchables".into()).spawn(move || {
         let _com = platform::ComGuard::init();
         let t0 = std::time::Instant::now();
         let scripts = if enabled_scripts { sauron_launchables::scripts::discover(&dirs) } else { Discovery { commands: Vec::new(), warnings: Vec::new() } };
-        let games = sauron_launchables::games::discover_games();
-        log::info!("found {} script commands ({} warnings) and {} games in {:?}", scripts.commands.len(), scripts.warnings.len(), games.len(), t0.elapsed());
+        log::info!("found {} script commands ({} warnings) in {:?}", scripts.commands.len(), scripts.warnings.len(), t0.elapsed());
         for (path, why) in &scripts.warnings {
             log::warn!("script {}: {why}", path.display());
         }
         let mut icons = Vec::new();
-        for g in &games {
-            if have_icons.contains(&g.id) {
-                continue;
-            }
-            let img = g.icon.as_ref().and_then(|p| load_image_file(p)).or_else(|| g.exe.as_ref().and_then(|e| shell_icon(e)));
-            if let Some(img) = img {
-                icons.push((g.id.clone(), img));
-            }
-        }
         for c in &scripts.commands {
             if have_icons.contains(&c.id) {
                 continue;
@@ -79,7 +101,27 @@ pub fn spawn_discovery(ctx: egui::Context, tx: Sender<IndexMsg>, dirs: Vec<PathB
                 icons.push((c.id.clone(), img));
             }
         }
-        let _ = tx.send(IndexMsg::Launchables(Discovered { scripts, games, icons }));
+        if tx.send(IndexMsg::Launchables(Discovered { scripts: Some(scripts), games: None, icons })).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+
+        // On another disk, macOS may ask the user first, which takes as long as they like.
+        use sauron_launchables::games::{discover_games, discover_games_on_all_disks};
+        let t1 = std::time::Instant::now();
+        let games = if games_on_all_disks { discover_games_on_all_disks() } else { discover_games() };
+        log::info!("found {} games in {:?}", games.len(), t1.elapsed());
+        let mut icons = Vec::new();
+        for g in &games {
+            if have_icons.contains(&g.id) {
+                continue;
+            }
+            let img = g.icon.as_ref().and_then(|p| load_image_file(p)).or_else(|| g.exe.as_ref().and_then(|e| shell_icon(e)));
+            if let Some(img) = img {
+                icons.push((g.id.clone(), img));
+            }
+        }
+        let _ = tx.send(IndexMsg::Launchables(Discovered { scripts: None, games: Some(games), icons }));
         ctx.request_repaint();
     });
 }
@@ -111,8 +153,8 @@ pub fn script_item(cmd: &ScriptCommand, inline: Option<&InlineOutput>, has_icon:
     let mut item = Item::new(cmd.id.clone(), cmd.title.clone(), Kind::Script, icon)
         .subtitle(subtitle)
         .action(ActionEntry::new(if cmd.arguments.is_empty() { "Run" } else { "Run…" }, Action::RunScript(cmd.id.clone())))
-        .action(ActionEntry::new("Edit Script", Action::Open(cmd.path.to_string_lossy().to_string())))
-        .action(ActionEntry::new("Show in Explorer", Action::Reveal(cmd.path.to_string_lossy().to_string())))
+        .action(ActionEntry::new("Edit Script", Action::Edit(cmd.path.to_string_lossy().to_string())))
+        .action(ActionEntry::new(wording::REVEAL, Action::Reveal(cmd.path.to_string_lossy().to_string())))
         .action(ActionEntry::new("Copy Path", Action::Copy(cmd.path.to_string_lossy().to_string())));
     if let Some(p) = &cmd.package_name {
         item.keywords.push(p.clone());

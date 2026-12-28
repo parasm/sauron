@@ -6,10 +6,14 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// System prompt for Quick AI (one-shot answers in the search bar).
-pub const QUICK_AI_SYSTEM_PROMPT: &str = "You are Quick AI inside Sauron, a keyboard launcher for Windows. \
+pub const QUICK_AI_SYSTEM_PROMPT: &str = concat!(
+    "You are Quick AI inside Sauron, a keyboard launcher for ",
+    platform_name!(),
+    ". \
 Answer the user's question directly and concisely: lead with the answer, then add only the detail that helps. \
 Use Markdown sparingly (short lists, fenced code blocks for code). \
-If the question is ambiguous, answer the most likely interpretation and mention the assumption in one short sentence.";
+If the question is ambiguous, answer the most likely interpretation and mention the assumption in one short sentence."
+);
 
 /// Who wrote a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -203,6 +207,15 @@ mod tests {
         assert_eq!(r.system_prompt(), None);
         let r = ChatRequest::new("p", vec![]).with_model("m").with_system("s");
         assert_eq!((r.model.as_deref(), r.system.as_deref()), (Some("m"), Some("s")));
+    }
+
+    #[test]
+    fn system_prompts_name_the_platform() {
+        let platform = if cfg!(target_os = "macos") { "macOS" } else { "Windows" };
+        for prompt in [QUICK_AI_SYSTEM_PROMPT, crate::COMMAND_SYSTEM_PROMPT] {
+            assert!(prompt.contains(&format!("a keyboard launcher for {platform}. ")), "{prompt}");
+            assert!(!prompt.contains('\n') && !prompt.contains("  "), "{prompt}");
+        }
     }
 
     #[test]

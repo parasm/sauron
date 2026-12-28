@@ -1,4 +1,5 @@
-//! Installed-game discovery for Steam, Epic Games, GOG and Ubisoft Connect.
+//! Installed-game discovery for Steam and Epic Games, on Windows also GOG and Ubisoft
+//! Connect. (On a Mac, GOG games are ordinary apps, and there is no Ubisoft Connect.)
 //!
 //! Everything here is read-only (registry and launcher data files); nothing is
 //! launched. [`discover_games`] typically takes well under 300 ms, runs each
@@ -6,8 +7,13 @@
 //! missing launcher just produces fewer games (see [`LauncherReport`]).
 
 mod epic;
+// Only Windows has these launchers' registry entries; making games of them is tested everywhere.
+#[cfg(any(windows, test))]
 mod gog;
+#[cfg(target_os = "macos")]
+mod mac;
 mod steam;
+#[cfg(any(windows, test))]
 mod ubisoft;
 pub mod vdf;
 
@@ -21,9 +27,9 @@ pub enum Launcher {
     Steam,
     /// Epic Games Launcher (`com.epicgames.launcher://apps/…?action=launch`).
     Epic,
-    /// GOG Galaxy (`goggalaxy://openGameView/<id>`) or the game's exe.
+    /// GOG Galaxy (`goggalaxy://openGameView/<id>`) or the game's exe. Windows only.
     Gog,
-    /// Ubisoft Connect (`uplay://launch/<id>/0`). Best effort.
+    /// Ubisoft Connect (`uplay://launch/<id>/0`). Best effort. Windows only.
     Ubisoft,
 }
 
@@ -61,14 +67,15 @@ pub struct Game {
     pub name: String,
     /// Which launcher owns it.
     pub launcher: Launcher,
-    /// What to pass to `ShellExecute("open", …)`: a protocol URL or an exe path.
+    /// What to pass to `ShellExecute("open", …)` or `open`: a protocol URL or an exe path.
     pub launch: String,
     /// Install folder, when known.
     pub install_dir: Option<PathBuf>,
-    /// Main executable, when known (not available for Steam without parsing the
-    /// binary `appinfo.vdf`).
+    /// Main executable, when known; on macOS the app bundle. (For Steam on Windows that
+    /// would take parsing the binary `appinfo.vdf`.)
     pub exe: Option<PathBuf>,
-    /// An icon source: a cached image file (Steam) or the exe to extract an icon from.
+    /// An icon source: a cached image file (Steam) or the exe to extract an icon from. On
+    /// macOS the app bundle comes first, because Steam's image is only 32 pixels wide.
     pub icon: Option<PathBuf>,
 }
 
@@ -106,12 +113,35 @@ pub struct GameDiscovery {
 
 /// Finds installed games across all supported launchers. Blocking file and
 /// registry I/O: call it from a worker thread.
+///
+/// On macOS other disks are left alone, because opening a folder there makes macOS ask the user;
+/// [`discover_games_on_all_disks`] is for when they have agreed.
 pub fn discover_games() -> Vec<Game> {
-    discover_games_detailed().games
+    discover(cfg!(windows)).games
+}
+
+/// [`discover_games`], including those on external and network disks.
+pub fn discover_games_on_all_disks() -> Vec<Game> {
+    discover(true).games
 }
 
 /// Like [`discover_games`], with per-launcher diagnostics.
 pub fn discover_games_detailed() -> GameDiscovery {
+    discover(cfg!(windows))
+}
+
+/// Whether to open a folder that a launcher mentions.
+fn may_open(folder: &std::path::Path, all_disks: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    return all_disks || !mac::is_on_other_disk(folder);
+    #[cfg(windows)]
+    {
+        let _ = (folder, all_disks);
+        true
+    }
+}
+
+fn discover(all_disks: bool) -> GameDiscovery {
     let mut results: Vec<(Vec<Game>, LauncherReport)> = std::thread::scope(|scope| {
         let handles: Vec<_> = Launcher::ALL
             .iter()
@@ -120,10 +150,14 @@ pub fn discover_games_detailed() -> GameDiscovery {
                     let start = Instant::now();
                     let mut report = LauncherReport::new(launcher);
                     let games = match launcher {
-                        Launcher::Steam => steam::discover(&mut report),
-                        Launcher::Epic => epic::discover(&mut report),
+                        Launcher::Steam => steam::discover(&mut report, all_disks),
+                        Launcher::Epic => epic::discover(&mut report, all_disks),
+                        #[cfg(windows)]
                         Launcher::Gog => gog::discover(&mut report),
+                        #[cfg(windows)]
                         Launcher::Ubisoft => ubisoft::discover(&mut report),
+                        #[cfg(target_os = "macos")]
+                        Launcher::Gog | Launcher::Ubisoft => Vec::new(),
                     };
                     report.found = games.len();
                     report.elapsed = start.elapsed();

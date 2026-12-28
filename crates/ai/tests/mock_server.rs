@@ -37,7 +37,14 @@ enum Reply {
     Status { status: u16, body: String, headers: Vec<(String, String)> },
     /// Accept the connection, read the request, then close without answering (connection reset).
     Drop,
+    /// Send these raw bytes (none, or the beginning of a response), then fall silent and keep the
+    /// connection open until the client closes it.
+    Hang(Vec<u8>),
 }
+
+/// Head of a streaming response; the body follows in chunks.
+const SSE_HEAD: &str = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\
+                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
 
 struct MockServer {
     url: String,
@@ -130,9 +137,7 @@ fn handle(mut stream: TcpStream, reply: Reply, tx: &mpsc::Sender<Captured>) {
             let _ = stream.flush();
         }
         Reply::Sse { body, chunk, delay } => {
-            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\n\
-                        transfer-encoding: chunked\r\nconnection: close\r\n\r\n";
-            if stream.write_all(head.as_bytes()).is_err() {
+            if stream.write_all(SSE_HEAD.as_bytes()).is_err() {
                 return;
             }
             for piece in body.chunks(chunk.max(1)) {
@@ -149,6 +154,12 @@ fn handle(mut stream: TcpStream, reply: Reply, tx: &mpsc::Sender<Captured>) {
             let _ = stream.write_all(b"0\r\n\r\n");
             let _ = stream.flush();
         }
+        Reply::Hang(start) => {
+            let _ = stream.write_all(&start);
+            let _ = stream.flush();
+            // Returns when the client is gone (or after the read timeout, which fails the test).
+            let _ = stream.read(&mut tmp);
+        }
     }
 }
 
@@ -164,7 +175,8 @@ fn status(status: u16, body: &str) -> Reply {
     Reply::Status { status, body: body.to_owned(), headers: Vec::new() }
 }
 
-/// A client whose only provider points at the mock, with a fixed key (no Credential Manager).
+/// A client whose only provider points at the mock, with a fixed key (the real credential store
+/// isn't touched).
 fn client_for(server: &MockServer, kind: ProviderKind, key: Option<&str>) -> AiClient {
     let key = key.map(str::to_owned);
     let mut cfg = ProviderConfig::new("mock", kind, "Mock", "test-model");
@@ -380,6 +392,44 @@ fn connection_refused_gives_ollama_hint() {
     assert!(matches!(client.test_connection("ollama"), Err(Error::Connect(_))));
 }
 
+/// `localhost` can be `::1` first (it is on macOS), while Ollama only listens on 127.0.0.1.
+#[test]
+fn localhost_finds_a_server_on_the_ipv4_loopback() {
+    let server = MockServer::start(vec![sse("ollama_basic.sse", 64, 0)]);
+    let port = server.url.rsplit_once(':').unwrap().1;
+    let cfg = ProviderConfig::new("ollama", ProviderKind::Ollama, "Ollama", "llama3.2")
+        .with_base_url(format!("http://localhost:{port}"));
+    let client = AiClient::new(vec![cfg]).with_key_resolver(|_| Ok(None));
+    assert_eq!(client.complete(ChatRequest::quick("ollama", "sky?")).unwrap(), "The sky is blue.");
+}
+
+/// Cancelling has to wake a read that is waiting for the server, before and within the response.
+#[test]
+fn cancel_interrupts_a_silent_server() {
+    let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+    let started = format!("{SSE_HEAD}{:x}\r\n{delta}\r\n", delta.len());
+    for start in [String::new(), started] {
+        let server = MockServer::start(vec![Reply::Hang(start.clone().into_bytes())]);
+        let client = client_for(&server, ProviderKind::OpenAi, Some("k"));
+        let mut stream = client.stream(ChatRequest::quick("mock", "hi"));
+        server.next_request();
+        if !start.is_empty() {
+            assert_eq!(stream.recv_timeout(Duration::from_secs(10)), Some(AiEvent::Delta("Hel".into())));
+        }
+        thread::sleep(Duration::from_millis(50)); // let the worker block in the read
+        assert_eq!(server.closed_connections(), 0);
+
+        let cancelled_at = Instant::now();
+        stream.cancel();
+        while server.closed_connections() == 0 && cancelled_at.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        // The client's own read timeout is 5 s, so only the cancel can have ended it.
+        assert_eq!(server.closed_connections(), 1, "the read wasn't interrupted (started: {})", !start.is_empty());
+        assert_eq!(stream.try_recv(), None);
+    }
+}
+
 #[test]
 fn cancel_stops_reading_and_closes_the_connection() {
     // 1 ms per 4 bytes ≈ 300 ms for the whole fixture: long enough to cancel in the middle.
@@ -482,6 +532,35 @@ fn test_connection_paths() {
     assert!(server.next_request().header("authorization").is_none());
 }
 
+/// A compatible server may or may not want the key. If it does and the key couldn't be read, the
+/// user must hear about the credential store, not about a "rejected" key.
+#[test]
+fn an_unreadable_optional_key_is_reported_when_the_server_wants_one() {
+    let unreadable = Error::Secrets("Couldn't read the API key: access wasn't allowed.".into());
+    let client_for = |server: &MockServer| {
+        let e = unreadable.clone();
+        client_for(server, ProviderKind::OpenAiCompatible, None).with_key_resolver(move |_| Err(e.clone()))
+    };
+
+    let refusal = status(401, r#"{"error":{"message":"missing api key"}}"#);
+    let server = MockServer::start(vec![refusal]);
+    let client = client_for(&server);
+    let mut stream = client.stream(ChatRequest::quick("mock", "hi"));
+    let (_, terminal) = collect(&mut stream);
+    assert_eq!(terminal, vec![AiEvent::Error(unreadable.to_string())]);
+    assert_eq!(stream.error(), Some(&unreadable));
+    assert!(server.next_request().header("authorization").is_none());
+    assert_eq!(client.test_connection("mock"), Err(unreadable.clone()));
+    assert_eq!(client.list_models("mock"), Err(unreadable.clone()));
+
+    // One that needs no key just works, and other failures keep their own message.
+    let server = MockServer::start(vec![sse("openai_basic.sse", 64, 0), status(500, "")]);
+    let client = client_for(&server);
+    assert!(!client.complete(ChatRequest::quick("mock", "hi")).unwrap().is_empty());
+    assert!(server.next_request().header("authorization").is_none());
+    assert!(matches!(client.test_connection("mock"), Err(Error::Server { status: 500, .. })));
+}
+
 #[test]
 fn stream_with_waker_fires_per_event() {
     let server = MockServer::start(vec![sse("openai_basic.sse", 16, 1)]);
@@ -509,8 +588,9 @@ fn real_local_ollama() {
     assert!(!text.trim().is_empty());
 }
 
-/// Spends a few tokens on the real Anthropic API using the key stored in Credential Manager
-/// for provider `anthropic` (set one with `secrets::set_key`). Run manually:
+/// Spends a few tokens on the real Anthropic API using the key stored in Credential Manager or the
+/// Keychain for provider `anthropic` (set one with `secrets::set_key`). macOS asks whether this test
+/// may read a key that the app saved. Run manually:
 /// `cargo test --manifest-path crates/ai/Cargo.toml --test mock_server -- --ignored real_anthropic`
 #[test]
 #[ignore = "calls the paid Anthropic API with the stored key"]

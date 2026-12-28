@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.parasm.sauron</string>
+	<key>CFBundleName</key>
+	<string>Sauron</string>
+	<key>CFBundleDisplayName</key>
+	<string>Sauron</string>
+	<key>CFBundleExecutable</key>
+	<string>sauron</string>
+	<key>CFBundleIconFile</key>
+	<string>sauron</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<!-- Both versions are filled in from Cargo.toml by scripts/package.sh. -->
+	<key>CFBundleShortVersionString</key>
+	<string>0.0.0</string>
+	<key>CFBundleVersion</key>
+	<string>0.0.0</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.productivity</string>
+	<!-- A menu bar app; "Show in Dock" changes that while it runs. -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>NSHumanReadableCopyright</key>
+	<string>MIT License</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Sauron link</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>sauron</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Shown when macOS asks for a permission. -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Sauron controls other apps only when you ask it to: play and pause in Spotify or Music, empty the Trash, log out, restart or switch dark mode.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>Sauron lists file names so you can search them. The index stays on this Mac.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>Sauron lists file names so you can search them. The index stays on this Mac.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>Sauron lists file names so you can search them. The index stays on this Mac.</string>
+	<key>NSFileProviderDomainUsageDescription</key>
+	<string>Sauron lists file names in your cloud folders so you can search them. The index stays on this Mac.</string>
+	<key>NSAppleMusicUsageDescription</key>
+	<string>Sauron lists file names in your music folder so you can search them. The index stays on this Mac.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Sauron connects to an AI server on your own network if you entered one in Settings.</string>
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>Sauron looks for games there, or lists file names in the folders you added to its file search.</string>
+	<key>NSNetworkVolumesUsageDescription</key>
+	<string>Sauron looks for games there, or lists file names in the folders you added to its file search.</string>
+</dict>
+</plist>

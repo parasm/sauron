@@ -2,14 +2,14 @@
 name = "sauron-desktop"
 version = "0.1.0"
 edition = "2024"
-description = "Switch Windows, window management and virtual desktops for Sauron (Windows 10 21H2+/11)."
+description = "Switch Windows, window management and virtual desktops for Sauron (Windows 10 21H2+/11, macOS 13+)."
 license = "MIT"
 publish = false
 
 [dependencies]
 log = "0.4"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
@@ -25,3 +25,43 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sauron-mac = { path = "../mac" }
+# Only for the window server's list of Spaces (src/mac/spaces.rs).
+libc = "0.2"
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFDictionary",
+    "CFNumber",
+    "CFString",
+    "objc2",
+] }
+
+# tests/own_window.rs arranges a window of its own; the tests in src/mac/vdesk.rs look at key events.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2 = { version = "0.6", features = ["std"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+    "bitflags",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSWindow",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSGeometry", "NSString", "objc2-core-foundation"] }
+
+[[test]]
+name = "own_window"
+harness = false

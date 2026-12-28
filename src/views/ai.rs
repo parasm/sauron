@@ -7,6 +7,7 @@ use sauron_ai::{AiClient, AiEvent, AiStream, Chat, ChatStore, Message, NEW_CHAT_
 
 use super::{AppCmd, Detail, DetailBody, Outcome, Row, RowIcon, TranscriptMsg, View, ViewAction, ViewCtx, ago, tile};
 use crate::config::AiConfig;
+use crate::platform::wording::ENTER_KEY;
 use crate::theme::Palette;
 
 pub struct AiChatView {
@@ -210,7 +211,7 @@ impl View for AiChatView {
     }
 
     fn placeholder(&self) -> String {
-        "Message… (↵ to send, ↑↓ to pick a chat)".into()
+        format!("Message… ({ENTER_KEY} to send, ↑↓ to pick a chat)")
     }
 
     fn update(&mut self, ctx: &ViewCtx, _query: &str) {
@@ -257,10 +258,10 @@ impl View for AiChatView {
                 msgs.push(TranscriptMsg {
                     mine: false,
                     label: "Sauron".into(),
-                    text: "Ask anything. Type below and press ↵; the answer streams here.\n\nAnswers go through your own API key straight to the provider (nothing passes through Sauron's servers; there are none).".into(),
+                    text: format!("Ask anything. Type below and press {ENTER_KEY}; the answer streams here.\n\nAnswers go through your own API key straight to the provider (nothing passes through Sauron's servers; there are none)."),
                 });
                 let key_state = if self.client.provider(&self.provider).is_some_and(|p| p.kind.uses_key()) {
-                    if sauron_ai::secrets::has_key(&self.provider) { "saved".to_owned() } else { "missing (Ctrl+K → Set API Key…)".to_owned() }
+                    if sauron_ai::secrets::has_key(&self.provider) { "saved".to_owned() } else { crate::platform::wording::keys("missing (Ctrl+K → Set API Key…)") }
                 } else {
                     "not needed".to_owned()
                 };
@@ -269,7 +270,7 @@ impl View for AiChatView {
             }
         }
         if let Some((err, needs_key)) = &self.error {
-            let hint = if *needs_key { "\nCtrl+K → Set API Key… opens Settings." } else { "" };
+            let hint = if *needs_key { crate::platform::wording::keys("\nCtrl+K → Set API Key… opens Settings.") } else { String::new() };
             msgs.push(TranscriptMsg { mine: false, label: "Error".into(), text: format!("{err}{hint}") });
         }
         Some(Detail { body: DetailBody::Transcript(msgs), metadata })

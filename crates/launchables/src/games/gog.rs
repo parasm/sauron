@@ -3,11 +3,16 @@
 
 use std::path::PathBuf;
 
+#[cfg(windows)]
 use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE};
 
-use super::{Game, Launcher, LauncherReport};
+#[cfg(windows)]
+use super::LauncherReport;
+use super::{Game, Launcher};
+#[cfg(windows)]
 use crate::win::{reg_key_exists, reg_string, reg_subkeys};
 
+#[cfg(windows)]
 const GAMES_KEYS: &[&str] = &[r"SOFTWARE\WOW6432Node\GOG.com\Games", r"SOFTWARE\GOG.com\Games"];
 
 /// The registry values of one game key.
@@ -21,11 +26,13 @@ pub(crate) struct Entry {
 }
 
 /// GOG Galaxy registers the `goggalaxy:` protocol and its client path.
+#[cfg(windows)]
 pub(crate) fn galaxy_installed() -> bool {
     reg_key_exists(HKEY_CLASSES_ROOT, r"goggalaxy\shell\open\command")
         || reg_string(HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\GOG.com\GalaxyClient\paths", "client").is_some()
 }
 
+#[cfg(windows)]
 pub(crate) fn discover(report: &mut LauncherReport) -> Vec<Game> {
     let mut entries = Vec::new();
     for key in GAMES_KEYS {
@@ -117,6 +124,7 @@ mod tests {
         assert_eq!(no_exe.exe, None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn registry_probe_is_read_only_and_tolerant() {
         // Works whether or not GOG is installed.

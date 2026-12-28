@@ -3,6 +3,7 @@
 
 use sauron_desktop::Layout;
 
+use crate::platform::wording::per_os;
 use crate::search::{Action, ActionEntry, DesktopCmd, Icon, Item, Kind, Tone};
 
 pub fn items() -> Vec<Item> {
@@ -22,9 +23,12 @@ pub fn items() -> Vec<Item> {
             .keywords(kw)
             .action(ActionEntry::new(title, Action::Desktop(cmd)))
     };
-    v.push(desk("next", "Next Desktop", "Switch to the virtual desktop on the right", &["virtual desktop", "workspace", "switch desktop"], DesktopCmd::Next));
-    v.push(desk("prev", "Previous Desktop", "Switch to the virtual desktop on the left", &["virtual desktop", "workspace", "switch desktop"], DesktopCmd::Previous));
+    v.push(desk("next", "Next Desktop", per_os!(win: "Switch to the virtual desktop on the right", mac: "Switch to the Space on the right"), &["virtual desktop", "workspace", "switch desktop", "space"], DesktopCmd::Next));
+    v.push(desk("prev", "Previous Desktop", per_os!(win: "Switch to the virtual desktop on the left", mac: "Switch to the Space on the left"), &["virtual desktop", "workspace", "switch desktop", "space"], DesktopCmd::Previous));
+    // macOS offers no way to add or remove a Space from another app.
+    #[cfg(windows)]
     v.push(desk("new", "New Desktop", "Create a virtual desktop and switch to it", &["virtual desktop", "workspace", "add desktop"], DesktopCmd::New));
+    #[cfg(windows)]
     v.push(desk("close", "Close Desktop", "Close the current virtual desktop", &["virtual desktop", "workspace", "remove desktop"], DesktopCmd::Close));
     v
 }

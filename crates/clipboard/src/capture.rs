@@ -1,20 +1,71 @@
-//! Turning raw clipboard data into a history record plus blobs. Pure apart from `read_raw`.
+//! Turning raw clipboard data into a history record plus blobs, and back into what `copy` puts on
+//! the clipboard. Pure; reading and writing the clipboard is up to `win` and `mac`.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use crate::classify::{classify, preview};
-use crate::formats::parse_dib;
 use crate::imaging::{Fnv, Rgba, decode_png, encode_png, thumbnail};
 use crate::persist::Payload;
 use crate::store::{Record, to_ms};
-use crate::win::clipboard::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, Clipboard, formats};
 use crate::{ClipKind, INLINE_TEXT_CHARS, ImageMeta};
 
 /// HTML/RTF larger than this is not kept (Office can produce enormous RTF).
-const MAX_RICH_BYTES: usize = 8 * 1024 * 1024;
-/// Images (PNG or DIB) larger than this are not recorded.
-const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_RICH_BYTES: usize = 8 * 1024 * 1024;
+/// Images (as they are on the clipboard) larger than this are not recorded.
+pub(crate) const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// What the configuration says about recording.
+#[derive(Clone, Debug)]
+pub(crate) struct Rules {
+    pub excluded_apps: Vec<String>,
+    pub max_text_bytes: usize,
+}
+
+impl Rules {
+    /// Whether to read the HTML and RTF that come with `text`. Formatting belongs to the whole
+    /// text; it is dropped when the text has to be cut, so there is no point in fetching it.
+    pub fn wants_formatting(&self, text: &str) -> bool {
+        !is_cut(text, self.max_text_bytes)
+    }
+}
+
+/// Outcome of looking at the clipboard after a change.
+#[derive(Debug)]
+pub(crate) enum Captured {
+    /// Record this.
+    Content(RawCapture),
+    /// Private, excluded or Sauron's own: nothing to record.
+    Nothing,
+    /// The app is still filling the clipboard, or has just changed it again: look again shortly.
+    #[cfg(target_os = "macos")]
+    Unsettled,
+}
+
+/// A picture the way the clipboard has it.
+#[derive(Debug)]
+pub(crate) enum RawImage {
+    Png(Vec<u8>),
+    /// `CF_DIBV5` if present, else `CF_DIB`.
+    #[cfg(any(windows, test))]
+    Dib(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Tiff(Vec<u8>),
+}
+
+impl RawImage {
+    fn decode(&self) -> Option<Rgba> {
+        match self {
+            RawImage::Png(png) => decode_png(png).ok(),
+            #[cfg(any(windows, test))]
+            RawImage::Dib(dib) => crate::formats::parse_dib(dib),
+            // AppKit knows every kind of TIFF, and converts the colours to sRGB.
+            #[cfg(target_os = "macos")]
+            RawImage::Tiff(tiff) => sauron_mac::image::decode(tiff, crate::imaging::MAX_PIXELS)
+                .map(|(width, height, pixels)| Rgba { width, height, pixels }),
+        }
+    }
+}
 
 /// What the monitor copied out of the clipboard.
 #[derive(Debug, Default)]
@@ -22,9 +73,7 @@ pub(crate) struct RawCapture {
     pub text: Option<String>,
     pub html: Option<Vec<u8>>,
     pub rtf: Option<Vec<u8>>,
-    pub png: Option<Vec<u8>>,
-    /// `CF_DIBV5` if present, else `CF_DIB`.
-    pub dib: Option<Vec<u8>>,
+    pub image: Option<RawImage>,
     pub files: Vec<PathBuf>,
     pub source_app: Option<String>,
     pub at: Option<SystemTime>,
@@ -32,40 +81,18 @@ pub(crate) struct RawCapture {
     pub seed: bool,
 }
 
-/// Reads the formats we care about from the open clipboard. `formats` is the enumerated list.
-pub(crate) fn read_raw(cb: &Clipboard, present: &[u32], source_app: Option<String>, seed: bool) -> RawCapture {
-    let f = formats();
-    let has = |id: u32| present.contains(&id);
-    let mut raw = RawCapture { source_app, at: Some(SystemTime::now()), seed, ..Default::default() };
-    if has(CF_HDROP) {
-        raw.files = cb.read_bytes(CF_HDROP).map(|b| crate::formats::parse_dropfiles(&b)).unwrap_or_default();
-    }
-    if has(CF_UNICODETEXT) {
-        raw.text = cb.read_text();
-    }
-    if raw.text.as_ref().is_some_and(|t| !t.trim().is_empty()) {
-        if has(f.html) {
-            raw.html = cb.read_bytes(f.html).filter(|b| b.len() <= MAX_RICH_BYTES);
-        }
-        if has(f.rtf) {
-            raw.rtf = cb.read_bytes(f.rtf).filter(|b| b.len() <= MAX_RICH_BYTES);
-        }
-    } else if raw.files.is_empty() {
-        if has(f.png) {
-            raw.png = cb.read_bytes(f.png).filter(|b| b.len() <= MAX_IMAGE_BYTES);
-        }
-        if raw.png.is_none() {
-            let id = if has(CF_DIBV5) {
-                Some(CF_DIBV5)
-            } else if has(CF_DIB) {
-                Some(CF_DIB)
-            } else {
-                None
-            };
-            raw.dib = id.and_then(|id| cb.read_bytes(id)).filter(|b| b.len() <= MAX_IMAGE_BYTES);
-        }
-    }
-    raw
+/// What `copy` puts on the clipboard.
+#[derive(Debug)]
+pub(crate) enum Content {
+    /// Text, with its formatting unless only plain text is wanted.
+    Text(Payload),
+    /// An image, as PNG.
+    Image(Vec<u8>),
+    Files {
+        paths: Vec<PathBuf>,
+        /// Only the paths, as text.
+        plain_text: bool,
+    },
 }
 
 /// An image ready to store.
@@ -81,6 +108,18 @@ pub(crate) struct Built {
     pub payload: Option<Payload>,
     pub image: Option<BuiltImage>,
     pub seed: bool,
+}
+
+/// Whether there is nothing to see in `text`. On macOS, U+FFFC doesn't count either: text views copy
+/// it in place of each picture in the text, and it is all the text there is when only a picture is
+/// selected.
+pub(crate) fn is_blank(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || (cfg!(target_os = "macos") && c == '\u{FFFC}'))
+}
+
+/// Whether a text exceeds the configured limit (which is never taken lower than 16 bytes).
+fn is_cut(text: &str, max_text_bytes: usize) -> bool {
+    text.len() > max_text_bytes.max(16)
 }
 
 /// Cuts `s` to at most `max` bytes on a char boundary.
@@ -121,17 +160,11 @@ pub(crate) fn build(raw: RawCapture, max_text_bytes: usize) -> Option<Built> {
     if !raw.files.is_empty() {
         return Some(build_files(raw));
     }
-    if let Some(text) = raw.text.as_deref().filter(|t| !t.trim().is_empty()) {
+    if let Some(text) = raw.text.as_deref().filter(|t| !is_blank(t)) {
         let text = text.to_owned();
         return Some(build_text(raw, text, max_text_bytes));
     }
-    let img = if let Some(png) = &raw.png {
-        decode_png(png).ok()
-    } else if let Some(dib) = &raw.dib {
-        parse_dib(dib)
-    } else {
-        None
-    }?;
+    let img = raw.image.as_ref()?.decode()?;
     build_image(raw, img)
 }
 
@@ -153,7 +186,7 @@ fn build_files(raw: RawCapture) -> Built {
 fn build_text(raw: RawCapture, text: String, max_text_bytes: usize) -> Built {
     let full_chars = text.chars().count();
     let kept = truncate_bytes(&text, max_text_bytes.max(16));
-    let truncated = kept.len() < text.len();
+    let truncated = is_cut(&text, max_text_bytes);
     let hash = Fnv::new().update(kept.as_bytes()).finish();
     let mut rec = base_record(classify(kept), preview(kept), &raw, hash);
     rec.char_count = full_chars;
@@ -172,10 +205,10 @@ fn build_text(raw: RawCapture, text: String, max_text_bytes: usize) -> Built {
 fn build_image(raw: RawCapture, img: Rgba) -> Option<Built> {
     let mut hasher = Fnv::new();
     hasher.update(&img.width.to_le_bytes()).update(&img.height.to_le_bytes()).update(&img.pixels);
-    let png = match &raw.png {
+    let png = match &raw.image {
         // Keep the producer's PNG bytes when that is what we decoded.
-        Some(p) => p.clone(),
-        None => encode_png(&img).ok()?,
+        Some(RawImage::Png(p)) => p.clone(),
+        _ => encode_png(&img).ok()?,
     };
     let thumb = thumbnail(&img);
     let thumb_png = encode_png(&thumb).ok()?;
@@ -199,7 +232,7 @@ pub(crate) mod tests {
         }
         let img = Rgba { width: w, height: h, pixels };
         RawCapture {
-            png: Some(encode_png(&img).unwrap()),
+            image: Some(RawImage::Png(encode_png(&img).unwrap())),
             source_app: Some("mspaint.exe".into()),
             ..Default::default()
         }
@@ -252,20 +285,26 @@ pub(crate) mod tests {
     #[test]
     fn whitespace_only_text_is_ignored() {
         assert!(build(text_capture("  \r\n\t"), 1 << 20).is_none());
+        assert!(build(text_capture(""), 1 << 20).is_none());
         assert!(build(RawCapture::default(), 1 << 20).is_none());
+        // Nor are the stand-ins for pictures that macOS' text views copy.
+        assert_eq!(build(text_capture("\u{FFFC}\n"), 1 << 20).is_none(), cfg!(target_os = "macos"));
+        assert!(build(text_capture("a\u{FFFC}"), 1 << 20).is_some());
     }
 
     #[test]
     fn files_win_over_text() {
-        let mut raw = text_capture("C:\\a.txt");
-        raw.files = vec![PathBuf::from(r"C:\Docs\report final.pdf"), PathBuf::from(r"D:\")];
+        const PATHS: [&str; 2] =
+            if cfg!(windows) { [r"C:\Docs\report final.pdf", r"D:\"] } else { ["/Docs/report final.pdf", "/"] };
+        let mut raw = text_capture("a.txt");
+        raw.files = PATHS.map(PathBuf::from).to_vec();
         let b = build(raw, 1 << 20).unwrap();
         assert_eq!(b.rec.kind, ClipKind::Files);
-        assert_eq!(b.rec.preview, "report final.pdf, D:\\");
+        assert_eq!(b.rec.preview, format!("report final.pdf, {}", PATHS[1]));
         assert_eq!(b.rec.files.len(), 2);
         assert!(b.rec.text.is_none());
         // Same paths in a different case are the same files.
-        let files = vec![PathBuf::from(r"c:\docs\REPORT FINAL.pdf"), PathBuf::from(r"d:\")];
+        let files = PATHS.map(|p| PathBuf::from(p.to_uppercase())).to_vec();
         let raw2 = RawCapture { files, ..Default::default() };
         assert_eq!(build(raw2, 1 << 20).unwrap().rec.hash, b.rec.hash);
     }
@@ -288,12 +327,58 @@ pub(crate) mod tests {
         assert_eq!(decode_png(&img.thumb_png).unwrap(), img.thumb);
         let decoded = decode_png(&img.png).unwrap();
         // Same pixels delivered as a DIB hash identically (dedupe across producers).
-        let raw = RawCapture { dib: Some(crate::formats::build_dibv5(&decoded)), ..Default::default() };
+        let dib = RawImage::Dib(crate::formats::build_dibv5(&decoded));
+        let raw = RawCapture { image: Some(dib), ..Default::default() };
         let from_dib = build(raw, 1 << 20).unwrap();
         assert_eq!(from_dib.rec.hash, b.rec.hash);
         assert_eq!(decode_png(&from_dib.image.unwrap().png).unwrap(), decoded);
         // Garbage image data yields nothing.
-        assert!(build(RawCapture { png: Some(vec![1, 2, 3]), ..Default::default() }, 1 << 20).is_none());
+        let garbage = RawCapture { image: Some(RawImage::Png(vec![1, 2, 3])), ..Default::default() };
+        assert!(build(garbage, 1 << 20).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn images_from_tiff() {
+        // 2×1 pixels, straight from the TIFF specification: RGB, no compression, big endian.
+        let mut tiff = b"MM\0\x2a\0\0\0\x08".to_vec();
+        let entries: [(u16, u16, u32, u32); 10] = [
+            (256, 3, 1, 2 << 16),     // width
+            (257, 3, 1, 1 << 16),     // height
+            (258, 3, 3, 8 + 2 + 124), // bits per sample, stored after the directory
+            (259, 3, 1, 1 << 16),     // no compression
+            (262, 3, 1, 2 << 16),     // RGB
+            (273, 4, 1, 8 + 2 + 130), // where the pixels are
+            (277, 3, 1, 3 << 16),     // samples per pixel
+            (278, 3, 1, 1 << 16),     // rows per strip
+            (279, 4, 1, 6),           // bytes of pixels
+            (284, 3, 1, 1 << 16),     // chunky
+        ];
+        tiff.extend((entries.len() as u16).to_be_bytes());
+        for (tag, kind, count, value) in entries {
+            tiff.extend(tag.to_be_bytes());
+            tiff.extend(kind.to_be_bytes());
+            tiff.extend(count.to_be_bytes());
+            tiff.extend(value.to_be_bytes());
+        }
+        tiff.extend([0; 4]); // no further directory
+        tiff.extend([0, 8, 0, 8, 0, 8]);
+        tiff.extend([255, 255, 255, 0, 0, 0]);
+        let raw = RawCapture { image: Some(RawImage::Tiff(tiff)), ..Default::default() };
+        let b = build(raw, 1 << 20).unwrap();
+        assert_eq!(b.rec.image, Some(ImageMeta { width: 2, height: 1 }));
+        let png = b.image.unwrap().png;
+        assert_eq!(decode_png(&png).unwrap().pixels, [255, 255, 255, 255, 0, 0, 0, 255], "stored as PNG");
+        let garbage = RawCapture { image: Some(RawImage::Tiff(vec![1, 2, 3])), ..Default::default() };
+        assert!(build(garbage, 1 << 20).is_none());
+    }
+
+    #[test]
+    fn formatting_is_only_wanted_for_whole_texts() {
+        let rules = |max_text_bytes| Rules { excluded_apps: Vec::new(), max_text_bytes };
+        assert!(rules(20).wants_formatting(&"x".repeat(20)));
+        assert!(!rules(20).wants_formatting(&"x".repeat(21)));
+        assert!(rules(0).wants_formatting(&"x".repeat(16)) && !rules(0).wants_formatting(&"x".repeat(17)));
     }
 
     #[test]

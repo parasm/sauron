@@ -1,57 +1,35 @@
-//! Display enumeration (physical pixels, per-monitor DPI).
-
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
-use windows::core::BOOL;
+//! Displays, as the layout engine sees them. `win/monitor.rs` and `mac/monitor.rs` list them.
 
 use crate::geometry::Rect;
-use crate::sys::{DpiGuard, rect_from};
 
-/// One display, as the layout engine sees it.
+/// One display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Monitor {
-    /// `HMONITOR` as an integer (stable while the display configuration is unchanged).
+    /// `HMONITOR` (Windows) or `CGDirectDisplayID` (macOS) as an integer. Stable while the
+    /// display configuration is unchanged.
     pub handle: isize,
-    /// Position in [`monitors`] order: left-to-right, then top-to-bottom. This is the
-    /// `monitor_index` used by [`crate::WindowInfo`] and by Next/Previous Display.
+    /// Position in [`monitors`](crate::monitors) order: left-to-right, then top-to-bottom. This
+    /// is the `monitor_index` used by [`crate::WindowInfo`] and by Next/Previous Display.
     pub index: usize,
-    /// Full monitor rectangle, physical pixels in virtual-screen space.
+    /// The whole display: physical pixels in virtual-screen space on Windows, points on macOS.
     pub rect: Rect,
-    /// Monitor rectangle minus the taskbar and other app bars.
+    /// The display without the taskbar and other app bars, or without menu bar and Dock.
     pub work_area: Rect,
-    /// Effective DPI (96 = 100%).
+    /// Effective DPI (96 = 100%). On macOS 96 × the backing scale, so 192 on Retina displays;
+    /// coordinates there are points and must *not* be scaled by it.
     pub dpi: u32,
     pub is_primary: bool,
 }
 
 impl Monitor {
-    /// Scale factor (DPI / 96).
+    /// Scale factor (DPI / 96): physical pixels per logical pixel.
     pub fn scale(&self) -> f64 {
         self.dpi as f64 / 96.0
     }
 }
 
-unsafe extern "system" fn collect(h: HMONITOR, _dc: HDC, _r: *mut RECT, lp: LPARAM) -> BOOL {
-    // SAFETY: `lp` is the `Vec<HMONITOR>` pointer passed to `EnumDisplayMonitors` below and
-    // outlives the enumeration.
-    let out = unsafe { &mut *(lp.0 as *mut Vec<HMONITOR>) };
-    out.push(h);
-    BOOL(1)
-}
-
-/// All displays, left-to-right then top-to-bottom. Rects are physical pixels regardless of
-/// the calling process's DPI awareness.
-pub fn monitors() -> Vec<Monitor> {
-    let _dpi = DpiGuard::per_monitor_v2();
-    let mut handles: Vec<HMONITOR> = Vec::with_capacity(3);
-    unsafe {
-        let _ = EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut handles as *mut _ as isize));
-    }
-    let mut list: Vec<Monitor> = handles.into_iter().filter_map(|h| describe(h, 0)).collect();
+/// Sorts displays left-to-right, then top-to-bottom, and numbers them.
+pub(crate) fn in_order(mut list: Vec<Monitor>) -> Vec<Monitor> {
     list.sort_by_key(|m| (m.rect.left, m.rect.top));
     for (i, m) in list.iter_mut().enumerate() {
         m.index = i;
@@ -59,42 +37,17 @@ pub fn monitors() -> Vec<Monitor> {
     list
 }
 
-fn describe(h: HMONITOR, index: usize) -> Option<Monitor> {
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    unsafe {
-        if !GetMonitorInfoW(h, &mut info).as_bool() {
-            return None;
-        }
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        if GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() || dpi_x == 0 {
-            dpi_x = 96;
-        }
-        Some(Monitor {
-            handle: h.0 as isize,
-            index,
-            rect: rect_from(info.rcMonitor),
-            work_area: rect_from(info.rcWork),
-            dpi: dpi_x,
-            is_primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
-        })
-    }
-}
-
-/// `HMONITOR` of the display the window is (mostly) on, as an integer.
-pub(crate) fn monitor_handle_for(hwnd: HWND) -> isize {
-    unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST).0 as isize }
-}
-
-/// The window's display from an already-enumerated list (falls back to the primary, then
-/// the first display, so callers always get one when any display exists).
-pub(crate) fn monitor_of(list: &[Monitor], hwnd: HWND) -> Option<&Monitor> {
-    let h = monitor_handle_for(hwnd);
-    list.iter().find(|m| m.handle == h).or_else(|| list.iter().find(|m| m.is_primary)).or_else(|| list.first())
+/// The display showing most of `rect`, else the nearest one. `None` only without displays.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn showing(list: &[Monitor], rect: Rect) -> Option<&Monitor> {
+    let rects: Vec<Rect> = list.iter().map(|m| m.rect).collect();
+    list.get(crate::display_for_rect(&rects, rect)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitors;
 
     #[test]
     fn enumerates_at_least_one_display_with_sane_geometry() {
@@ -111,5 +64,24 @@ mod tests {
             assert!((pair[0].rect.left, pair[0].rect.top) <= (pair[1].rect.left, pair[1].rect.top));
         }
         println!("{} display(s)", list.len());
+    }
+
+    fn display(rect: Rect, is_primary: bool) -> Monitor {
+        Monitor { handle: 0, index: 9, rect, work_area: rect, dpi: 96, is_primary }
+    }
+
+    #[test]
+    fn numbered_from_left_to_right() {
+        let main = Rect::new(0, 0, 1512, 982);
+        let left = Rect::new(-1920, -100, 0, 980);
+        let above = Rect::new(0, -1080, 1920, 0);
+        let list = in_order(vec![display(main, true), display(left, false), display(above, false)]);
+        assert_eq!(list.iter().map(|m| (m.index, m.rect)).collect::<Vec<_>>(), [(0, left), (1, above), (2, main)]);
+        assert!(list[2].is_primary);
+
+        assert_eq!(showing(&list, Rect::new(-300, 0, 100, 300)).map(|m| m.index), Some(0));
+        assert_eq!(showing(&list, Rect::new(10, 100, 300, 300)).map(|m| m.index), Some(2));
+        assert_eq!(showing(&list, Rect::new(3000, 900, 3300, 1200)).map(|m| m.index), Some(2), "off screen: nearest");
+        assert_eq!(showing(&[], main), None);
     }
 }

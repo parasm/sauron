@@ -3,6 +3,7 @@
 
 use super::{Detail, DetailBody, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, tile};
 use crate::platform::processes;
+use crate::platform::wording::{self, per_os};
 use crate::platform::stats::{ProcStat, Stats, StatsSnapshot};
 use crate::theme::{Palette, lerp};
 
@@ -53,7 +54,7 @@ impl PerformanceView {
         self.rows = procs
             .iter()
             .map(|s| {
-                let mut r = Row::new(s.name.trim_end_matches(".exe").trim_end_matches(".EXE").to_owned());
+                let mut r = Row::new(wording::program_name(&s.name));
                 r.subtitle = format!(
                     "{}{}",
                     match self.sort {
@@ -130,7 +131,7 @@ impl View for PerformanceView {
                 metadata.push((String::new(), String::new()));
                 metadata.push((p.name.clone(), format!("{} process{}", p.pids, if p.pids == 1 { "" } else { "es" })));
                 metadata.push(("CPU".into(), format!("{:.1}% of all cores", p.cpu)));
-                metadata.push(("Memory".into(), format!("{} working set", mb(p.ram_mb))));
+                metadata.push(("Memory".into(), format!("{} {}", mb(p.ram_mb), per_os!(win: "working set", mac: "resident"))));
                 metadata.push(("GPU".into(), format!("{:.0}%", p.gpu)));
                 let bar = |v: f32, max: f32| {
                     let n = ((v / max).clamp(0.0, 1.0) * 24.0).round() as usize;
@@ -150,10 +151,8 @@ impl View for PerformanceView {
                 v.push(ViewAction::new(format!("Sort by {}", s.label())));
             }
         }
-        if let Some(p) = self.procs.get(index) {
-            if !processes::is_protected(&p.name) {
-                v.push(ViewAction::destructive(format!("End Task: {}", p.name)));
-            }
+        if let Some(p) = self.procs.get(index).filter(|p| !processes::is_protected(&p.name)) {
+            v.push(ViewAction::destructive(format!("{}{}", wording::END_TASK, p.name)));
         }
         v
     }
@@ -169,13 +168,8 @@ impl View for PerformanceView {
             };
             return Outcome::Stay;
         }
-        if let Some(name) = label.strip_prefix("End Task: ") {
-            let (ok, failed) = processes::terminate_by_name(name);
-            return Outcome::Toast(match (ok, failed) {
-                (0, 0) => format!("{name} is already gone"),
-                (n, 0) => format!("Ended {n} process{}", if n == 1 { "" } else { "es" }),
-                (n, f) => format!("Ended {n}, couldn't end {f} (elevated?)"),
-            });
+        if let Some(name) = label.strip_prefix(wording::END_TASK) {
+            return Outcome::Toast(processes::end(name));
         }
         Outcome::Stay
     }

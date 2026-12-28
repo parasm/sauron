@@ -1,56 +1,45 @@
-//! Software dimming and night tint through the GDI gamma ramp (`SetDeviceGammaRamp`), which
-//! works on every monitor, internal or external, with or without DDC/CI.
+//! Software dimming and night tint through the display's gamma ramp, which works on every monitor,
+//! internal or external, whether or not its brightness can be set.
 //!
-//! The first [`apply_tint`] captures each display's current ramp (the user's calibration)
-//! into a global `OnceLock`; [`reset_tint`] puts those back. The ramp is per display
-//! device, applied via a DC created with `CreateDCW(NULL, "\\.\DISPLAYn", ...)`.
+//! The first [`apply_tint`] captures each display's current ramp (the user's calibration);
+//! [`reset_tint`] puts those back. What to send is worked out here; `win/gamma.rs`
+//! (`SetDeviceGammaRamp`) and `mac/gamma.rs` (`CGSetDisplayTransferByTable`) read and write the
+//! ramps, and document what limits there are:
 //!
-//! ## Limits you need to know
-//! * **Dark ramps are refused.** Since Vista, GDI validates the ramp against a "gamma
-//!   range". Measured on Windows 10 22H2 + NVIDIA (`gamma_acceptance_probe` test): a ramp is
-//!   accepted iff **every channel's full-scale output is ≥ 50 %** (`ramp[c][255] ≥ 0x8000`);
-//!   the DC style and the other entries do not matter. That limit applies to brightness ×
-//!   colour multiplier *per channel*, so a warm tint eats into the budget: at 3400 K blue is
-//!   already 0.53, so `0.9 @ 3400 K` would be refused. Unless the caller passes `allow_dark`
-//!   to [`apply_tint_with`], [`build_ramp`] therefore floors each channel at
-//!   [`SAFE_MIN_BRIGHTNESS`] (0.5): the result is the dimmest/warmest ramp the driver
-//!   accepts ([`Tint::effective_multipliers`] tells the UI what was really applied, and
-//!   [`Tint::is_limited`] whether anything was lost). With `allow_dark` the raw ramp is sent
-//!   and refused ones come back as `Err(GammaRejected)`. The limit is lifted system-wide by
-//!   the registry value [`GAMMA_RANGE_REGISTRY_KEY`] (`GdiICMGammaRange` = `256`, DWORD,
-//!   under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM`), which needs admin and a
-//!   log-off; f.lux and Redshift document the same key.
-//! * **The ramp is not permanent.** Windows reverts to the default ramp when the display
-//!   mode changes (resolution, a fullscreen game toggling exclusive mode, monitor
-//!   hot-plug, log-off) and when the process that set it exits. Re-apply
-//!   [`current_tint`] after such events, and call [`reset_tint`] on exit so the captured
-//!   calibration is restored rather than the identity ramp.
-//! * Exclusive-fullscreen D3D games own the output and may override or ignore the ramp.
-//! * HDR mode (advanced colour) ignores the GDI gamma ramp entirely.
+//! * **Windows refuses dark ramps.** Without `allow_dark`, [`build_ramp`] floors each channel at
+//!   [`SAFE_MIN_BRIGHTNESS`] (0.5): the result is the dimmest/warmest ramp the driver accepts
+//!   ([`Tint::effective_multipliers`] tells the UI what was really applied, and
+//!   [`Tint::is_limited`] whether anything was lost). macOS accepts any ramp, so nothing is
+//!   floored there and `allow_dark` makes no difference; only [`MIN_BRIGHTNESS`] holds, to keep
+//!   the screen readable.
+//! * **The ramp is not permanent.** Both systems go back to their own when the display mode
+//!   changes (resolution, a fullscreen game, monitor hot-plug, sleep) and when the process that
+//!   set it exits. Re-apply [`current_tint`] after such events, and call [`reset_tint`] on exit so
+//!   that the captured calibration is restored.
 
 use std::sync::{Mutex, OnceLock};
 
-use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
-use windows::Win32::UI::ColorSystem::{GetDeviceGammaRamp, SetDeviceGammaRamp};
-use windows::core::PCWSTR;
-
-use crate::sys::wide;
+use super::os::gamma as os;
 use crate::{Error, Result};
 
 /// The registry value that lifts the gamma-range limit (admin, takes effect after log-off).
+#[cfg(windows)]
 pub const GAMMA_RANGE_REGISTRY_KEY: &str = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ICM\GdiICMGammaRange = 256 (DWORD)";
 
 /// Lowest brightness this crate will ever produce (with `allow_dark`).
 pub const MIN_BRIGHTNESS: f32 = 0.2;
-/// Lowest per-channel output (brightness × colour multiplier) without `allow_dark`: the
-/// default Windows gamma range refuses anything below 50 % at full scale (measured).
-pub const SAFE_MIN_BRIGHTNESS: f32 = 0.5;
+/// Lowest brightness without `allow_dark`. Windows: also the lowest per-channel output
+/// (brightness × colour multiplier), because the default gamma range refuses anything below
+/// 50 % at full scale (measured). macOS has no such limit, so it is [`MIN_BRIGHTNESS`].
+pub const SAFE_MIN_BRIGHTNESS: f32 = if cfg!(windows) { 0.5 } else { MIN_BRIGHTNESS };
+/// What every channel must reach at full scale for the system to take the ramp.
+const CHANNEL_FLOOR: f32 = if cfg!(windows) { SAFE_MIN_BRIGHTNESS } else { 0.0 };
 /// Warmest colour temperature (candle light).
 pub const MIN_TEMPERATURE_K: u32 = 1900;
 /// Neutral colour temperature: multipliers (1, 1, 1).
 pub const MAX_TEMPERATURE_K: u32 = 6500;
 
-/// A GDI gamma ramp: 256 entries of 0..=65535 for red, green and blue.
+/// A gamma ramp: 256 entries of 0..=65535 for red, green and blue.
 #[derive(Clone, PartialEq, Eq)]
 pub struct GammaRamp(pub [[u16; 256]; 3]);
 
@@ -118,18 +107,20 @@ impl Tint {
     }
 
     /// The per-channel full-scale multipliers (`brightness × kelvin_to_rgb`) that
-    /// [`build_ramp`] will actually use: floored at [`SAFE_MIN_BRIGHTNESS`] unless `allow_dark`.
+    /// [`build_ramp`] will actually use: on Windows floored at [`SAFE_MIN_BRIGHTNESS`] unless
+    /// `allow_dark`.
     pub fn effective_multipliers(&self, allow_dark: bool) -> [f32; 3] {
         let t = self.clamped(allow_dark);
-        let floor = if allow_dark { 0.0 } else { SAFE_MIN_BRIGHTNESS };
+        let floor = if allow_dark { 0.0 } else { CHANNEL_FLOOR };
         kelvin_to_rgb(t.temperature_k).map(|m| (t.brightness * m).max(floor).min(1.0))
     }
 
-    /// True if the default gamma range forces a less dim / less warm ramp than requested
-    /// (i.e. some channel was floored); the UI can suggest [`GAMMA_RANGE_REGISTRY_KEY`].
+    /// True if Windows' default gamma range forces a less dim / less warm ramp than requested
+    /// (i.e. some channel was floored); the UI can suggest `GAMMA_RANGE_REGISTRY_KEY`. Never true
+    /// on macOS.
     pub fn is_limited(&self) -> bool {
         let t = self.clamped(true);
-        kelvin_to_rgb(t.temperature_k).iter().any(|m| t.brightness * m < SAFE_MIN_BRIGHTNESS - 1e-6)
+        kelvin_to_rgb(t.temperature_k).iter().any(|m| t.brightness * m < CHANNEL_FLOOR - 1e-6)
     }
 }
 
@@ -173,8 +164,9 @@ pub fn kelvin_to_rgb(kelvin: u32) -> [f32; 3] {
 }
 
 /// Builds the linear ramp for a tint: `value = input × brightness × channel multiplier`,
-/// using [`Tint::effective_multipliers`] (per-channel floor at [`SAFE_MIN_BRIGHTNESS`]
-/// unless `allow_dark`). Always monotonic.
+/// using [`Tint::effective_multipliers`] (on Windows with a per-channel floor at
+/// [`SAFE_MIN_BRIGHTNESS`] unless `allow_dark`). Always monotonic. On macOS the display's own
+/// curve takes the place of `input`, so its calibration stays in effect under the tint.
 pub fn build_ramp(tint: &Tint, allow_dark: bool) -> GammaRamp {
     let mult = tint.effective_multipliers(allow_dark);
     let mut ramp = [[0u16; 256]; 3];
@@ -187,46 +179,10 @@ pub fn build_ramp(tint: &Tint, allow_dark: bool) -> GammaRamp {
     GammaRamp(ramp)
 }
 
-struct DisplayDc(HDC);
-
-impl DisplayDc {
-    fn open(device: &str) -> Result<Self> {
-        let name = wide(device);
-        let mut hdc = unsafe { CreateDCW(PCWSTR::null(), PCWSTR(name.as_ptr()), PCWSTR::null(), None) };
-        if hdc.is_invalid() {
-            hdc = unsafe { CreateDCW(PCWSTR(name.as_ptr()), PCWSTR::null(), PCWSTR::null(), None) };
-        }
-        if hdc.is_invalid() { Err(Error::Unsupported("cannot open a device context for the display")) } else { Ok(Self(hdc)) }
-    }
-}
-
-impl Drop for DisplayDc {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.0);
-        }
-    }
-}
-
-/// Reads the current gamma ramp of a display device (`\\.\DISPLAY1`, see
-/// [`super::MonitorInfo::id`]).
+/// Reads the current gamma ramp of a display device ([`super::MonitorInfo::id`]). On macOS the
+/// display's table may be finer; this is every nth point of it.
 pub fn read_ramp(device: &str) -> Result<GammaRamp> {
-    let dc = DisplayDc::open(device)?;
-    let mut ramp = GammaRamp([[0u16; 256]; 3]);
-    if unsafe { GetDeviceGammaRamp(dc.0, ramp.0.as_mut_ptr() as *mut _) }.as_bool() {
-        Ok(ramp)
-    } else {
-        Err(Error::Unsupported("the display driver does not expose a gamma ramp"))
-    }
-}
-
-fn write_ramp(device: &str, ramp: &GammaRamp) -> Result<()> {
-    let dc = DisplayDc::open(device)?;
-    if unsafe { SetDeviceGammaRamp(dc.0, ramp.0.as_ptr() as *const _) }.as_bool() {
-        Ok(())
-    } else {
-        Err(Error::GammaRejected(device.to_string()))
-    }
+    os::read_ramp(device)
 }
 
 static ORIGINAL: OnceLock<Vec<(String, GammaRamp)>> = OnceLock::new();
@@ -236,17 +192,20 @@ fn current_lock() -> std::sync::MutexGuard<'static, Option<Tint>> {
     CURRENT.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Applies a tint to every display, flooring each channel at [`SAFE_MIN_BRIGHTNESS`] so the
-/// default gamma range accepts it (see [`Tint::is_limited`]). The first call captures the
-/// original ramps for [`reset_tint`]. ~2 ms per display; fine on the UI thread.
+/// Applies a tint to every display. On Windows each channel is floored at
+/// [`SAFE_MIN_BRIGHTNESS`] so the default gamma range accepts it (see [`Tint::is_limited`]). The
+/// first call captures the original ramps for [`reset_tint`]. ~2 ms per display; fine on the UI
+/// thread. Applying the same tint again changes nothing, so it can be repeated to survive
+/// display-mode changes.
 pub fn apply_tint(tint: &Tint) -> Result<()> {
     apply_tint_with(tint, false)
 }
 
 /// Like [`apply_tint`], but `allow_dark` sends the raw ramp (brightness down to
-/// [`MIN_BRIGHTNESS`], any temperature); expect `Err(GammaRejected)` from drivers that
-/// enforce the default gamma range unless [`GAMMA_RANGE_REGISTRY_KEY`] is set. Displays that
-/// reject the ramp are reported after the others have been tinted.
+/// [`MIN_BRIGHTNESS`], any temperature); on Windows expect `Err(GammaRejected)` from drivers that
+/// enforce the default gamma range unless `GAMMA_RANGE_REGISTRY_KEY` is set. On macOS both
+/// functions do the same. Displays that reject the ramp are reported after the others have been
+/// tinted.
 pub fn apply_tint_with(tint: &Tint, allow_dark: bool) -> Result<()> {
     let devices = super::display_device_names();
     if devices.is_empty() {
@@ -265,11 +224,10 @@ pub fn apply_tint_with(tint: &Tint, allow_dark: bool) -> Result<()> {
             .collect()
     });
     let tint = tint.clamped(allow_dark);
-    let ramp = build_ramp(&tint, allow_dark);
     let mut first_err = None;
     let mut applied = 0;
     for d in &devices {
-        match write_ramp(d, &ramp) {
+        match os::apply(d, &tint, allow_dark) {
             Ok(()) => applied += 1,
             Err(e) => {
                 log::warn!("gamma ramp rejected on {d}: {e}");
@@ -283,32 +241,17 @@ pub fn apply_tint_with(tint: &Tint, allow_dark: bool) -> Result<()> {
     first_err.map_or(Ok(()), Err)
 }
 
-/// Restores the ramps captured by the first [`apply_tint`] (identity for displays that
-/// appeared later). No-op if nothing was ever applied. Call this before exiting.
+/// Restores the ramps from before the tint. On Windows those captured by the first
+/// [`apply_tint`], and identity for displays that appeared later; on macOS each display's own,
+/// whenever it appeared. No-op if nothing was ever applied. Call this before exiting.
 pub fn reset_tint() -> Result<()> {
     let Some(originals) = ORIGINAL.get() else {
         *current_lock() = None;
         return Ok(());
     };
-    let mut first_err = None;
-    let mut restored = Vec::new();
-    for (device, ramp) in originals {
-        let result = write_ramp(device, ramp).or_else(|_| write_ramp(device, &GammaRamp::identity()));
-        if let Err(e) = result {
-            log::warn!("cannot restore the gamma ramp of {device}: {e}");
-            first_err.get_or_insert(e);
-        }
-        restored.push(device.as_str());
-    }
-    for device in super::display_device_names() {
-        if !restored.contains(&device.as_str())
-            && let Err(e) = write_ramp(&device, &GammaRamp::identity())
-        {
-            first_err.get_or_insert(e);
-        }
-    }
+    let result = os::restore(originals);
     *current_lock() = None;
-    first_err.map_or(Ok(()), Err)
+    result
 }
 
 /// The tint last applied by this process, `None` after [`reset_tint`] (or never applied).
@@ -413,6 +356,7 @@ mod tests {
 
     /// The default gamma range refuses any channel below 50 % at full scale (measured), so
     /// without `allow_dark` every channel is floored there and the ramp is always accepted.
+    #[cfg(windows)]
     #[test]
     fn per_channel_floor_without_allow_dark() {
         let warm_dim = Tint { brightness: 0.7, temperature_k: 3400 };
@@ -438,13 +382,27 @@ mod tests {
         assert!(build_ramp(&warm_dim, true).peak()[2] < 0.4);
     }
 
+    /// macOS takes any ramp, so nothing is floored and nothing is lost.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn no_floor_on_macos() {
+        for (b, k) in [(0.2, 1900), (0.5, 3400), (1.0, 1900), (0.6, 2700)] {
+            let tint = Tint { brightness: b, temperature_k: k };
+            assert_eq!(tint.effective_multipliers(false), tint.effective_multipliers(true));
+            assert_eq!(build_ramp(&tint, false), build_ramp(&tint, true));
+            assert!(!tint.is_limited());
+        }
+        let darkest = Tint { brightness: 0.0, temperature_k: 6500 }.effective_multipliers(true);
+        assert!(darkest.iter().all(|m| close(*m, MIN_BRIGHTNESS, 1e-6)), "still readable: {darkest:?}");
+    }
+
     /// Read-only smoke: the current ramp of the first display is readable.
     #[test]
     fn smoke_read_current_ramp() {
         let devices = super::super::display_device_names();
         assert!(!devices.is_empty(), "no display devices");
         let t = std::time::Instant::now();
-        let ramp = read_ramp(&devices[0]).expect("GetDeviceGammaRamp");
+        let ramp = read_ramp(&devices[0]).expect("the gamma ramp");
         let elapsed = t.elapsed();
         assert_eq!(ramp.0[0].len(), 256);
         println!("{} display device(s); ramp of the first read in {:.2} ms: {ramp:?}, monotonic: {}", devices.len(), elapsed.as_secs_f64() * 1e3, ramp.is_monotonic());
@@ -452,73 +410,6 @@ mod tests {
         assert_eq!(current_tint(), None);
         assert!(original_ramps().is_none());
         assert!(reset_tint().is_ok(), "reset without apply is a no-op");
-    }
-
-    /// Diagnostic: which ramps and DC styles does this driver accept? Each attempt is visible
-    /// for ~50 ms and the original ramp is restored after every one. Run with:
-    /// `cargo test --manifest-path crates/gaming/Cargo.toml -- --ignored gamma_acceptance_probe --nocapture`
-    #[test]
-    #[ignore = "briefly changes gamma ramps while probing; run explicitly"]
-    fn gamma_acceptance_probe() {
-        let devices = super::super::display_device_names();
-        let device = &devices[0];
-        let original = read_ramp(device).unwrap();
-        let mut i256 = [[0u16; 256]; 3];
-        for ch in &mut i256 {
-            for (i, v) in ch.iter_mut().enumerate() {
-                *v = (i * 256) as u16;
-            }
-        }
-        let t = |b: f32, k: u32| build_ramp(&Tint { brightness: b, temperature_k: k }, true);
-        let cases: Vec<(&str, GammaRamp)> = vec![
-            ("original", original.clone()),
-            ("identity i*257", GammaRamp::identity()),
-            ("i*256", GammaRamp(i256)),
-            ("0.95 neutral", t(0.95, 6500)),
-            ("0.9 neutral", t(0.9, 6500)),
-            ("0.8 neutral", t(0.8, 6500)),
-            ("0.7 neutral", t(0.7, 6500)),
-            ("0.5 neutral", t(0.5, 6500)),
-            ("0.4 neutral", t(0.4, 6500)),
-            ("0.2 neutral", t(0.2, 6500)),
-            ("1.0 @ 5000K", t(1.0, 5000)),
-            ("1.0 @ 3400K", t(1.0, 3400)),
-            ("1.0 @ 1900K", t(1.0, 1900)),
-            ("0.7 @ 3400K", t(0.7, 3400)),
-        ];
-        println!("device {device}, original {original:?}, first entries {:?}", &original.0[0][..4]);
-        for (name, ramp) in &cases {
-            let dc = DisplayDc::open(device).unwrap();
-            let ok = unsafe { SetDeviceGammaRamp(dc.0, ramp.0.as_ptr() as *const _) }.as_bool();
-            let err = if ok { String::new() } else { windows::core::Error::from_thread().to_string() };
-            drop(dc);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let restored = write_ramp(device, &original).is_ok();
-            println!("{name:>15}: {} {err} (restored {restored}) first {:?} last {:?}", if ok { "accepted" } else { "REJECTED" }, &ramp.0[0][..3], &ramp.0[0][253..]);
-        }
-        let name = wide(device);
-        let styles: [(&str, PCWSTR, PCWSTR); 3] = [
-            ("CreateDC(NULL, dev)", PCWSTR::null(), PCWSTR(name.as_ptr())),
-            ("CreateDC(dev, NULL)", PCWSTR(name.as_ptr()), PCWSTR::null()),
-            ("CreateDC(DISPLAY, NULL)", windows::core::w!("DISPLAY"), PCWSTR::null()),
-        ];
-        let ramp = t(0.7, 3400);
-        for (label, driver, dev) in styles {
-            let hdc = unsafe { CreateDCW(driver, dev, PCWSTR::null(), None) };
-            if hdc.is_invalid() {
-                println!("{label}: no DC");
-                continue;
-            }
-            let ok = unsafe { SetDeviceGammaRamp(hdc, ramp.0.as_ptr() as *const _) }.as_bool();
-            let err = if ok { String::new() } else { windows::core::Error::from_thread().to_string() };
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            let restored = unsafe { SetDeviceGammaRamp(hdc, original.0.as_ptr() as *const _) }.as_bool();
-            unsafe {
-                let _ = DeleteDC(hdc);
-            }
-            println!("{label}: {} {err} (restored {restored})", if ok { "accepted" } else { "REJECTED" });
-        }
-        assert_eq!(read_ramp(device).unwrap(), original, "probe must leave the ramp as it was");
     }
 
     /// Visibly tints every display warm and dimmer for 300 ms, then restores the captured
@@ -551,7 +442,11 @@ mod tests {
         reset.expect("reset_tint");
         assert_eq!(current_tint(), None);
         for (d, original) in devices.iter().zip(&before) {
-            assert_eq!(&read_ramp(d).unwrap(), original, "ramp of {d} not restored");
+            let now = read_ramp(d).unwrap();
+            let off_by = now.0.iter().flatten().zip(original.0.iter().flatten()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            // macOS keeps the table in its own format, which may round.
+            let rounding = if cfg!(windows) { 0 } else { 64 };
+            assert!(off_by <= rounding, "ramp of {d} not restored: off by {off_by}");
         }
         if let Err(p) = check {
             std::panic::resume_unwind(p);

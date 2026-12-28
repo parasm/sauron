@@ -2,7 +2,7 @@
 
 pub mod model;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
@@ -13,7 +13,8 @@ use chrono::{Datelike, Local, Timelike};
 pub use model::{Condition, Step, Trigger, Workflow};
 
 use crate::app::Signal;
-use crate::platform::{paths, processes};
+use crate::platform::processes::Running;
+use crate::platform::{Fullscreen, paths, window};
 
 /// Shared, persisted list of automations.
 #[derive(Clone)]
@@ -99,14 +100,14 @@ pub struct Scheduler {
 
 impl Scheduler {
     /// `on_tick` runs every poll (5 s) on the scheduler thread, for cheap periodic upkeep.
-    pub fn spawn(store: Store, tx: Sender<Signal>, ctx: egui::Context, fullscreen_probe: Arc<dyn Fn() -> bool + Send + Sync>, on_tick: Arc<dyn Fn() + Send + Sync>) -> Self {
+    pub fn spawn(store: Store, tx: Sender<Signal>, ctx: egui::Context, on_tick: Arc<dyn Fn() + Send + Sync>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
         let _ = std::thread::Builder::new().name("sauron-automation".into()).spawn(move || {
-            let mut running = processes::running_exes();
+            let mut running = Running::now();
             let mut last_fired: HashMap<String, (u32 /*yday*/, u32 /*minute*/)> = HashMap::new();
             let mut last_every: HashMap<String, Instant> = HashMap::new();
-            let mut was_fullscreen = false;
+            let mut fullscreen = FullscreenWatch::default();
             // Fire "when Sauron starts" once, shortly after launch.
             std::thread::sleep(Duration::from_secs(3));
             for w in store.all().into_iter().filter(|w| w.enabled && w.trigger == Trigger::SauronStarts) {
@@ -120,10 +121,8 @@ impl Scheduler {
                 let minute = now.hour() * 60 + now.minute();
                 let yday = now.ordinal();
                 let weekday = now.weekday().num_days_from_monday() as u8;
-                let now_running = processes::running_exes();
-                let fullscreen = fullscreen_probe();
-                let went_fullscreen = fullscreen && !was_fullscreen;
-                was_fullscreen = fullscreen;
+                let now_running = Running::now();
+                let went_fullscreen = fullscreen.is_new(window::fullscreen(), window::still_fullscreen);
                 let mut fire = Vec::new();
                 for w in store.all().into_iter().filter(|w| w.enabled) {
                     let hit = match &w.trigger {
@@ -148,14 +147,8 @@ impl Scheduler {
                             }
                             due
                         }
-                        Trigger::AppStarts { exe } => {
-                            let e = processes::normalize_exe(exe);
-                            !e.is_empty() && now_running.contains(&e) && !running.contains(&e)
-                        }
-                        Trigger::AppQuits { exe } => {
-                            let e = processes::normalize_exe(exe);
-                            !e.is_empty() && !now_running.contains(&e) && running.contains(&e)
-                        }
+                        Trigger::AppStarts { exe } => now_running.has(exe) && !running.has(exe),
+                        Trigger::AppQuits { exe } => !now_running.has(exe) && running.has(exe),
                         Trigger::Fullscreen => went_fullscreen,
                     };
                     if hit {
@@ -185,8 +178,28 @@ impl Drop for Scheduler {
     }
 }
 
+/// Notices when something goes full screen, and not again every time the user comes back to it.
+#[derive(Default)]
+struct FullscreenWatch {
+    known: Vec<isize>,
+}
+
+impl FullscreenWatch {
+    fn is_new(&mut self, now: Fullscreen, still: impl Fn(isize) -> bool) -> bool {
+        let current = match now {
+            Fullscreen::Unknown => return false,
+            Fullscreen::No => None,
+            Fullscreen::Yes(window) => Some(window),
+        };
+        self.known.retain(|w| Some(*w) == current || still(*w));
+        let new = current.filter(|w| !self.known.contains(w));
+        self.known.extend(new);
+        new.is_some()
+    }
+}
+
 /// Evaluates a condition right now.
-pub fn condition_holds(c: &Condition, running: &HashSet<String>) -> bool {
+pub fn condition_holds(c: &Condition, running: &Running) -> bool {
     let now = Local::now();
     match c {
         Condition::TimeBetween { from, to } => match (model::parse_hhmm(from), model::parse_hhmm(to)) {
@@ -194,8 +207,8 @@ pub fn condition_holds(c: &Condition, running: &HashSet<String>) -> bool {
             _ => false,
         },
         Condition::DayIs { days } => days.contains(&(now.weekday().num_days_from_monday() as u8)),
-        Condition::AppRunning { exe } => running.contains(&processes::normalize_exe(exe)),
-        Condition::AppNotRunning { exe } => !running.contains(&processes::normalize_exe(exe)),
+        Condition::AppRunning { exe } => running.has(exe),
+        Condition::AppNotRunning { exe } => !running.has(exe),
     }
 }
 
@@ -216,12 +229,12 @@ pub enum Effect {
 /// `emit` returns `Err(msg)` to abort.
 pub fn execute(steps: &[Step], emit: &mut dyn FnMut(Effect) -> Result<(), String>) -> Result<usize, String> {
     let mut count = 0;
-    let running = processes::running_exes();
+    let running = Running::now();
     execute_inner(steps, emit, &running, &mut count)?;
     Ok(count)
 }
 
-fn execute_inner(steps: &[Step], emit: &mut dyn FnMut(Effect) -> Result<(), String>, running: &HashSet<String>, count: &mut usize) -> Result<bool, String> {
+fn execute_inner(steps: &[Step], emit: &mut dyn FnMut(Effect) -> Result<(), String>, running: &Running, count: &mut usize) -> Result<bool, String> {
     for step in steps {
         *count += 1;
         match step {
@@ -233,6 +246,7 @@ fn execute_inner(steps: &[Step], emit: &mut dyn FnMut(Effect) -> Result<(), Stri
                     return Ok(false);
                 }
             }
+            Step::LaunchApp { app } if app.trim().is_empty() => return Err("the step “Launch” doesn't say which app".into()),
             Step::LaunchApp { app } => emit(Effect::LaunchApp(app.clone()))?,
             Step::Open { target } => emit(Effect::Open(target.clone()))?,
             Step::RunCommand { title } => emit(Effect::RunCommandByTitle(title.clone()))?,
@@ -269,6 +283,31 @@ mod tests {
         .unwrap();
         assert_eq!(seen, vec!["a", "b"]);
         assert_eq!(n, 4);
+    }
+
+    #[test]
+    fn a_step_without_an_app_fails() {
+        let steps = [Step::LaunchApp { app: "  ".into() }];
+        assert!(execute(&steps, &mut |_| panic!("nothing to launch")).unwrap_err().contains("app"));
+    }
+
+    #[test]
+    fn full_screen_counts_once_per_window() {
+        use Fullscreen::{No, Unknown, Yes};
+        let mut watch = FullscreenWatch::default();
+        // The windows that stay full screen on their own Space while something else is in front.
+        let spaces = |list: &'static [isize]| move |w: isize| list.contains(&w);
+        assert!(!watch.is_new(No, spaces(&[])));
+        assert!(watch.is_new(Yes(7), spaces(&[7])), "a game starts");
+        assert!(!watch.is_new(Yes(7), spaces(&[7])));
+        assert!(!watch.is_new(Unknown, spaces(&[7])), "the Eye is open");
+        assert!(!watch.is_new(Yes(7), spaces(&[7])));
+        assert!(!watch.is_new(No, spaces(&[7])), "another Space");
+        assert!(!watch.is_new(Yes(7), spaces(&[7])));
+        assert!(watch.is_new(Yes(8), spaces(&[7, 8])), "a film as well");
+        assert!(!watch.is_new(Yes(7), spaces(&[7, 8])));
+        assert!(!watch.is_new(No, spaces(&[])), "both have ended");
+        assert!(watch.is_new(Yes(7), spaces(&[7])));
     }
 
     #[test]

@@ -16,7 +16,7 @@ use crate::util::expand_path;
 pub enum ParseOutcome {
     /// No `@raycast.`/`@sauron.` metadata at all: an ordinary helper script.
     NotAScriptCommand,
-    /// Valid metadata, but `platform` excludes Windows. Carries the reason.
+    /// Valid metadata, but `platform` excludes this system. Carries the reason.
     Excluded(String),
     /// Metadata present but unusable (missing required key, bad argument, …).
     Invalid(String),
@@ -52,21 +52,36 @@ impl Metadata {
     fn is_empty(&self) -> bool {
         self.sauron.is_empty() && self.raycast.is_empty()
     }
+
+    /// Takes in the text of one comment, if it is a metadata entry.
+    fn add(&mut self, body: &str) {
+        let Some((sauron, key, value)) = metadata_entry(body) else { return };
+        let list = if sauron { &mut self.sauron } else { &mut self.raycast };
+        if !value.is_empty() && !list.iter().any(|(k, _)| *k == key) {
+            list.push((key, value));
+        }
+    }
 }
 
 /// Extracts metadata from the first [`METADATA_LINES`] lines. A metadata line is a
-/// comment (`#`, `//`, `::`, `--`, `REM`, `@REM`, or a line inside a `<# #>` / `/* */`
-/// block) whose text starts with `@raycast.<key>` or `@sauron.<key>`.
-fn extract(source: &str) -> Metadata {
+/// comment (`#`, `//`, `::`, `--`, `REM`, `@REM`, or a line inside a `<# #>`, `/* */` or
+/// AppleScript `(* *)` block) whose text starts with `@raycast.<key>` or `@sauron.<key>`.
+fn extract(source: &str, applescript: bool) -> Metadata {
     let mut meta = Metadata::default();
     let mut in_block = false;
+    // AppleScript blocks are kept apart, because only in them does `*)` end the comment. In
+    // other languages `(*` is code: `(*)` in a shell's `case` matches everything.
+    let mut in_applescript_block = false;
     for line in source.lines().take(METADATA_LINES) {
         let trimmed = line.trim();
-        if let Some((sauron, key, value)) = comment_body(trimmed, in_block).and_then(metadata_entry) {
-            let list = if sauron { &mut meta.sauron } else { &mut meta.raycast };
-            if !value.is_empty() && !list.iter().any(|(k, _)| *k == key) {
-                list.push((key, value));
-            }
+        if applescript && !in_block && (in_applescript_block || trimmed.starts_with("(*")) {
+            let body = trimmed.strip_prefix("(*").unwrap_or(trimmed);
+            in_applescript_block = !body.contains("*)");
+            meta.add(body.split("*)").next().unwrap_or(body).trim_start_matches('*'));
+            continue;
+        }
+        if let Some(body) = comment_body(trimmed, in_block) {
+            meta.add(body);
         }
         let opens = trimmed.starts_with("<#") || trimmed.starts_with("/*");
         let closes = |s: &str| s.contains("#>") || s.contains("*/");
@@ -77,6 +92,13 @@ fn extract(source: &str) -> Metadata {
         }
     }
     meta
+}
+
+/// Whether this is AppleScript, going by the file's name or its `#!` line.
+fn is_applescript(path: &Path, source: &str) -> bool {
+    let extensions = Interpreter::AppleScript.extensions();
+    path.extension().is_some_and(|ext| extensions.iter().any(|known| ext.eq_ignore_ascii_case(known)))
+        || source.lines().next().is_some_and(|line| line.starts_with("#!") && line.contains("osascript"))
 }
 
 /// The text after a comment marker, if `line` is a comment.
@@ -105,9 +127,11 @@ fn comment_body(line: &str, in_block: bool) -> Option<&str> {
 fn metadata_entry(body: &str) -> Option<(bool, String, String)> {
     let body = body.trim_start();
     let at = body.strip_prefix('@')?;
-    let (sauron, rest) = if at.len() >= 7 && at[..7].eq_ignore_ascii_case("sauron.") {
+    // `get`: the text after the `@` can be anything, also characters of several bytes.
+    let has_prefix = |prefix: &str| at.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix));
+    let (sauron, rest) = if has_prefix("sauron.") {
         (true, &at[7..])
-    } else if at.len() >= 8 && at[..8].eq_ignore_ascii_case("raycast.") {
+    } else if has_prefix("raycast.") {
         (false, &at[8..])
     } else {
         return None;
@@ -125,23 +149,24 @@ fn metadata_entry(body: &str) -> Option<(bool, String, String)> {
 }
 
 /// Parses a script's metadata. `path` should be absolute; it is used for the id,
-/// the interpreter (by extension) and to resolve relative icon/directory paths.
+/// the interpreter (by extension; on macOS a file without one needs a `#!` line) and to
+/// resolve relative icon/directory paths.
 pub fn parse_script(path: &Path, source: &str) -> ParseOutcome {
-    let meta = extract(source);
+    let meta = extract(source, is_applescript(path, source));
     if meta.is_empty() {
         return ParseOutcome::NotAScriptCommand;
     }
-    match build(path, &meta) {
+    match build(path, &meta, Interpreter::for_script(path, source)) {
         Ok(outcome) => outcome,
         Err(reason) => ParseOutcome::Invalid(reason),
     }
 }
 
-fn build(path: &Path, meta: &Metadata) -> Result<ParseOutcome, String> {
+fn build(path: &Path, meta: &Metadata, interpreter: Option<Interpreter>) -> Result<ParseOutcome, String> {
     if let Some(platform) = meta.get("platform")
-        && !platform_includes_windows(platform)
+        && !Platform::CURRENT.is_in(platform)
     {
-        return Ok(ParseOutcome::Excluded(format!("platform `{platform}` excludes Windows")));
+        return Ok(ParseOutcome::Excluded(format!("platform `{platform}` excludes {}", Platform::CURRENT.name())));
     }
     let mut warnings = Vec::new();
 
@@ -164,7 +189,7 @@ fn build(path: &Path, meta: &Metadata) -> Result<ParseOutcome, String> {
     let (title, mode) = (title.unwrap_or_default(), mode.unwrap_or_default());
     let mode = OutputMode::parse(mode)
         .ok_or_else(|| format!("unknown mode `{mode}` (expected fullOutput, compact, silent or inline)"))?;
-    let interpreter = Interpreter::for_path(path).ok_or("unsupported file type")?;
+    let interpreter = interpreter.ok_or("unsupported file type")?;
     let dir = path.parent().unwrap_or(Path::new(""));
 
     let needs_confirmation = match meta.get("needsconfirmation") {
@@ -331,11 +356,32 @@ fn parse_bool(value: &str) -> Option<bool> {
     }
 }
 
-/// `platform` values look like `windows`, `macOS`, `macos, windows` or a JSON list.
-fn platform_includes_windows(value: &str) -> bool {
-    value
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|t| matches!(t.to_ascii_lowercase().as_str(), "windows" | "win" | "win32" | "win64"))
+/// The systems a script's `platform` can name and Sauron runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Platform {
+    Windows,
+    MacOs,
+}
+
+impl Platform {
+    pub(crate) const CURRENT: Self = if cfg!(windows) { Self::Windows } else { Self::MacOs };
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::MacOs => "macOS",
+        }
+    }
+
+    /// Whether a `platform` value names this system. Values look like `windows`, `macOS`,
+    /// `macos, windows` or a JSON list.
+    pub(crate) fn is_in(self, value: &str) -> bool {
+        let names: &[&str] = match self {
+            Self::Windows => &["windows", "win", "win32", "win64"],
+            Self::MacOs => &["macos", "mac", "osx", "darwin"],
+        };
+        value.split(|c: char| !c.is_ascii_alphanumeric()).any(|word| names.contains(&word.to_ascii_lowercase().as_str()))
+    }
 }
 
 /// Emoji/text, `http(s)` URL, or a file path (relative to the script's folder).
@@ -368,8 +414,8 @@ pub(crate) fn icon_for_tests(value: &str, dir: &Path) -> Option<ScriptIcon> {
 }
 
 #[cfg(test)]
-pub(crate) fn keys_for_tests(source: &str) -> Vec<(bool, String, String)> {
-    let meta = extract(source);
+pub(crate) fn keys_for_tests(name: &str, source: &str) -> Vec<(bool, String, String)> {
+    let meta = extract(source, is_applescript(Path::new(name), source));
     meta.sauron
         .into_iter()
         .map(|(k, v)| (true, k, v))

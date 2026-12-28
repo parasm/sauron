@@ -10,6 +10,7 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
 use crate::app::Signal;
 use crate::config::{ItemHotkey, Shortcuts};
+use crate::platform::wording::per_os;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
@@ -110,6 +111,9 @@ impl Hotkeys {
                 Some(Target::Item(id)) => Signal::RunItem(id),
                 None => return,
             };
+            if matches!(signal, Signal::Hotkey(HotkeyAction::Summon | HotkeyAction::Settings) | Signal::RunItem(_)) {
+                crate::platform::window::wake();
+            }
             let _ = tx.send(signal);
             ctx.request_repaint();
         }));
@@ -212,6 +216,9 @@ pub fn spec_from_egui(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
     if mods.shift {
         parts.push("Shift");
     }
+    if mods.mac_cmd {
+        parts.push("Cmd"); // only ever set on macOS
+    }
     let is_fn = name.starts_with('F') && name.len() > 1 && name[1..].chars().all(|c| c.is_ascii_digit());
     if parts.is_empty() && !is_fn {
         return None; // bare keys would hijack normal typing
@@ -224,7 +231,7 @@ pub fn spec_from_egui(key: egui::Key, mods: egui::Modifiers) -> Option<String> {
     Some(spec)
 }
 
-/// "Ctrl+Alt+Right" → ["Ctrl", "Alt", "→"] for keycap display.
+/// "Ctrl+Alt+Right" → ["Ctrl", "Alt", "→"] for keycap display (["⌃", "⌥", "→"] on macOS).
 pub fn display_keys(spec: &str) -> Vec<String> {
     spec.split('+')
         .map(|k| match k.trim() {
@@ -237,10 +244,41 @@ pub fn display_keys(spec: &str) -> Vec<String> {
             "Backquote" => "`".to_owned(),
             "Equal" => "=".to_owned(),
             "Minus" => "-".to_owned(),
-            "Super" | "Meta" | "Cmd" => "Win".to_owned(),
+            "Semicolon" => ";".to_owned(),
+            "Quote" => "'".to_owned(),
+            "Slash" => "/".to_owned(),
+            "Backslash" => "\\".to_owned(),
+            "BracketLeft" => "[".to_owned(),
+            "BracketRight" => "]".to_owned(),
+            "Super" | "Meta" | "Cmd" => per_os!(win: "Win", mac: "⌘").to_owned(),
+            "Ctrl" => per_os!(win: "Ctrl", mac: "⌃").to_owned(),
+            "Alt" => per_os!(win: "Alt", mac: "⌥").to_owned(),
+            "Shift" => per_os!(win: "Shift", mac: "⇧").to_owned(),
             other => other.to_owned(),
         })
+        .map(on_this_keyboard)
         .collect()
+}
+
+/// Shortcuts name keys by what a US keyboard has in their place. This is what the user's own
+/// keyboard has there: `Z` is the key labelled Y on a German one.
+fn on_this_keyboard(key: String) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(c) = one_char(&key).and_then(sauron_mac::keys::char_in_place_of) {
+        return c.to_uppercase().collect();
+    }
+    key
+}
+
+#[cfg(target_os = "macos")]
+fn one_char(s: &str) -> Option<char> {
+    let mut chars = s.chars();
+    chars.next().filter(|_| chars.next().is_none())
+}
+
+/// A shortcut within a sentence: `Ctrl+Alt+K`, or `⌃⌥K` on macOS.
+pub fn spelled(spec: &str) -> String {
+    per_os!(win: spec.to_owned(), mac: display_keys(spec).concat())
 }
 
 #[cfg(test)]
@@ -257,6 +295,21 @@ mod tests {
         }
         assert!(spec_from_egui(egui::Key::A, egui::Modifiers::NONE).is_none());
         assert_eq!(spec_from_egui(egui::Key::F13, egui::Modifiers::NONE).as_deref(), Some("F13"));
+    }
+
+    #[test]
+    fn cmd_shortcuts_parse() {
+        let cmd_shift = egui::Modifiers { shift: true, mac_cmd: true, command: true, ..Default::default() };
+        let spec = spec_from_egui(egui::Key::K, cmd_shift).unwrap();
+        assert_eq!(spec, "Shift+Cmd+K");
+        assert!(spec.parse::<HotKey>().is_ok());
+        assert_eq!(display_keys("Shift+Cmd+K"), per_os!(win: ["Shift", "Win", "K"], mac: ["⇧", "⌘", "K"]));
+    }
+
+    #[test]
+    fn shortcuts_in_sentences() {
+        assert_eq!(spelled("Ctrl+Alt+Right"), per_os!(win: "Ctrl+Alt+Right", mac: "⌃⌥→"));
+        assert_eq!(spelled("Ctrl+F5"), per_os!(win: "Ctrl+F5", mac: "⌃F5"));
     }
 
     #[test]

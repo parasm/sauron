@@ -28,7 +28,7 @@ pub enum ClipKind {
     Color,
     /// A bitmap image.
     Image,
-    /// One or more files/folders copied in Explorer (`CF_HDROP`).
+    /// One or more files/folders copied in Explorer (`CF_HDROP`) or the Finder (file URLs).
     Files,
 }
 
@@ -67,7 +67,9 @@ pub struct ClipEntry {
     pub files: Vec<PathBuf>,
     /// For [`ClipKind::Image`]: the full image size.
     pub image: Option<ImageMeta>,
-    /// Executable name of the app that put the data on the clipboard, e.g. `"chrome.exe"`.
+    /// The app that put the data on the clipboard: its executable name on Windows (`"chrome.exe"`), its
+    /// app name on macOS (`"Google Chrome"`, or `"Universal Clipboard"` for what was copied on
+    /// another device). On macOS, `None` for content that was there before Sauron started.
     pub source_app: Option<String>,
     /// When it was copied (or last re-copied / de-duplicated).
     pub copied_at: SystemTime,
@@ -90,7 +92,8 @@ pub struct ClipboardConfig {
     /// Maximum number of entries; the oldest unpinned ones are evicted first.
     /// Pinned entries are never evicted, so the history can exceed this when many are pinned.
     pub max_entries: usize,
-    /// Executable names (case-insensitive, `.exe` optional) whose copies are never recorded.
+    /// Apps whose copies are never recorded, ignoring case: executable names on Windows (`.exe`
+    /// optional), app names or bundle identifiers on macOS.
     pub excluded_apps: Vec<String>,
     /// Per-entry text cap in UTF-8 bytes; longer text is truncated and flagged.
     pub max_text_bytes: usize,
@@ -112,9 +115,10 @@ impl ClipboardConfig {
 /// Options for [`crate::ClipboardHistory::paste`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PasteOptions {
-    /// Paste only `CF_UNICODETEXT` (drops HTML/RTF; files paste as their paths). Ignored for images.
+    /// Paste only the text (drops HTML/RTF; files paste as their paths). Ignored for images.
     pub plain_text: bool,
-    /// The window to paste into (an `HWND` as `isize`), normally the window that was in the
-    /// foreground before Sauron showed itself. `None` pastes into whatever is foreground.
+    /// The window to paste into, normally the one that was in the foreground before Sauron showed
+    /// itself: an `HWND` as `isize`, or on macOS a handle from `sauron_mac::window::front`. `None`
+    /// pastes into whatever is foreground (on macOS, once that isn't Sauron any more).
     pub target_window: Option<isize>,
 }

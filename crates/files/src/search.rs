@@ -4,28 +4,32 @@
 //! ancestor directory names for multi-word / path-ish queries); highlights are computed
 //! only for the entries that make the cut.
 
-use std::path::{Path, PathBuf};
+use std::borrow::Cow;
+use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::time::SystemTime;
 
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::prelude::*;
 
-use crate::store::{Entry, F_ASCII, ROOT_BIT, Store, eq_ignore_case, rel_components};
-use crate::winfs::from_unix_secs;
+use crate::meta::from_unix_secs;
+use crate::names::{compose, same_name};
+use crate::store::{Entry, F_ASCII, F_DECOMPOSED, ROOT_BIT, Store, rel_components};
 
 /// One search (or recent-files) result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FileHit {
-    /// Absolute path.
+    /// Absolute path, exactly as it is on disk.
     pub path: PathBuf,
-    /// File or folder name.
+    /// File or folder name, for display. On macOS accents are always composed (one character for
+    /// `é`), whatever the path has; macOS finds the file under either name.
     pub name: String,
-    /// Parent folder for display, with the profile folder shortened to `~`
-    /// (e.g. `~\Documents\Work`).
+    /// Parent folder for display, with the home folder shortened to `~` (e.g. `~\Documents\Work`,
+    /// `~/Documents/Work`) and `iCloud Drive` for that folder on macOS.
     pub parent_display: String,
+    /// A folder. macOS packages (apps, photo libraries) count as files, like in the Finder.
     pub is_dir: bool,
-    /// Size in bytes; `None` for directories.
+    /// Size in bytes; `None` for directories and macOS packages.
     pub size: Option<u64>,
     /// Last write time, if known.
     pub modified: Option<SystemTime>,
@@ -64,6 +68,7 @@ pub(crate) struct ParsedQuery {
 
 impl ParsedQuery {
     pub(crate) fn parse(query: &str) -> Option<Self> {
+        let query = compose(query);
         let raw = query.trim();
         let dir_bias = raw.ends_with(['/', '\\']);
         let parts: Vec<&str> =
@@ -93,14 +98,20 @@ fn matcher_config() -> Config {
     cfg
 }
 
-/// A `Utf32Str` view of an entry name, one unit per `char` (so match indices are char indices).
-fn utf32<'a>(store: &'a Store, e: &Entry, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
+/// The name of an entry as it is matched and shown.
+fn display_name<'a>(store: &'a Store, e: &Entry) -> Cow<'a, str> {
     let name = store.name(e);
+    if e.flags & F_DECOMPOSED != 0 { compose(name) } else { Cow::Borrowed(name) }
+}
+
+/// A `Utf32Str` view of an entry's display name, one unit per `char` (so match indices are char
+/// indices).
+fn utf32<'a>(store: &'a Store, e: &Entry, buf: &'a mut Vec<char>) -> Utf32Str<'a> {
     if e.flags & F_ASCII != 0 {
-        Utf32Str::Ascii(name.as_bytes())
+        Utf32Str::Ascii(store.name(e).as_bytes())
     } else {
         buf.clear();
-        buf.extend(name.chars());
+        buf.extend(display_name(store, e).chars());
         Utf32Str::Unicode(buf.as_slice())
     }
 }
@@ -146,9 +157,9 @@ fn recency_bonus(now: u32, mtime: u32) -> u32 {
 
 /// Bonuses that do not depend on the fuzzy score.
 fn static_bonus(store: &Store, e: &Entry, q: &ParsedQuery, now: u32) -> u32 {
-    let name = store.name(e);
+    let name = &*display_name(store, e);
     let mut b = 0;
-    if eq_ignore_case(name, &q.full_lower) {
+    if same_name(name, &q.full_lower) {
         b += BONUS_EXACT;
     }
     if starts_with_ci(name, &q.first_lower) {
@@ -157,7 +168,7 @@ fn static_bonus(store: &Store, e: &Entry, q: &ParsedQuery, now: u32) -> u32 {
         b += BONUS_WORD_PREFIX;
     }
     if let Some(qe) = &q.ext
-        && extension(name).is_some_and(|ne| eq_ignore_case(ne, qe))
+        && extension(name).is_some_and(|ne| same_name(ne, qe))
     {
         b += BONUS_EXT;
     }
@@ -216,19 +227,23 @@ fn highlights(store: &Store, e: &Entry, q: &ParsedQuery, m: &mut Matcher, buf: &
     idx
 }
 
-/// `parent` for display: `~` for the profile folder.
+/// `parent` for display: `~` for the home folder.
 pub(crate) fn display_parent(parent: &Path, home: Option<&Path>) -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = home.and_then(|home| crate::sys::places::icloud_display(home, parent)) {
+        return compose(&name).into_owned();
+    }
     if let Some(home) = home
         && let Some(rel) = rel_components(home, parent)
     {
         let mut s = String::from("~");
         for c in rel {
-            s.push('\\');
-            s.push_str(c);
+            s.push(MAIN_SEPARATOR);
+            s.push_str(&compose(c));
         }
         return s;
     }
-    parent.to_string_lossy().into_owned()
+    compose(&parent.to_string_lossy()).into_owned()
 }
 
 pub(crate) fn hit_from_entry(store: &Store, idx: u32, home: Option<&Path>, score: u32, highlights: Vec<u32>) -> FileHit {
@@ -236,10 +251,10 @@ pub(crate) fn hit_from_entry(store: &Store, idx: u32, home: Option<&Path>, score
     let path = store.full_path(idx);
     let parent_display = path.parent().map(|p| display_parent(p, home)).unwrap_or_default();
     FileHit {
-        name: store.name(e).to_string(),
+        name: display_name(store, e).into_owned(),
         parent_display,
         is_dir: e.is_dir(),
-        size: (!e.is_dir()).then_some(e.size),
+        size: e.known_size(),
         modified: from_unix_secs(e.mtime),
         score,
         highlights,
@@ -253,7 +268,7 @@ pub(crate) fn search(store: &Store, query: &str, limit: usize, home: Option<&Pat
     if limit == 0 || store.live() == 0 {
         return Vec::new();
     }
-    let now = crate::winfs::unix_secs(SystemTime::now());
+    let now = crate::meta::unix_secs(SystemTime::now());
     let entries = store.entries();
     let chunk = (entries.len() / (rayon::current_num_threads() * 4)).clamp(1024, 1 << 16);
     let cfg = matcher_config();
@@ -304,13 +319,19 @@ pub(crate) fn search(store: &Store, query: &str, limit: usize, home: Option<&Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::unix_secs;
     use crate::store::tests::{dir, file, store_from};
     use crate::store::{ROOT_BIT, Store};
-    use crate::winfs::unix_secs;
+    use crate::testutil::abs;
     use std::time::Instant;
 
     fn names(hits: &[FileHit]) -> Vec<&str> {
         hits.iter().map(|h| h.name.as_str()).collect()
+    }
+
+    /// How [`abs`] of the same path looks in `parent_display`, without a home folder.
+    fn shown(path: &str) -> String {
+        abs(path).to_string_lossy().into_owned()
     }
 
     #[test]
@@ -331,7 +352,7 @@ mod tests {
 
     #[test]
     fn prefix_beats_scattered_and_exact_wins() {
-        let s = store_from(r"C:\u", &["Documents/Report.pdf", "Documents/Repair notes.txt", "x/rep.pdf", "x/preparation.docx"]);
+        let s = store_from("u", &["Documents/Report.pdf", "Documents/Repair notes.txt", "x/rep.pdf", "x/preparation.docx"]);
         let hits = search(&s, "rep", 10, None);
         assert_eq!(names(&hits)[0], "rep.pdf", "{:?}", names(&hits));
         assert!(names(&hits).contains(&"preparation.docx"));
@@ -341,12 +362,12 @@ mod tests {
         assert_eq!(hits[0].highlights, (0..10).collect::<Vec<u32>>());
         assert_eq!(hits[0].size, Some(100));
         assert!(hits[0].modified.is_some());
-        assert_eq!(hits[0].parent_display, r"C:\u\Documents");
+        assert_eq!(hits[0].parent_display, shown("u/Documents"));
     }
 
     #[test]
     fn extension_bonus_when_query_has_a_dot() {
-        let s = store_from(r"C:\u", &["notes.txt", "notes.md", "notes.pdf"]);
+        let s = store_from("u", &["notes.txt", "notes.md", "notes.pdf"]);
         assert_eq!(names(&search(&s, "notes.md", 10, None))[0], "notes.md");
         assert_eq!(names(&search(&s, "notes.pdf", 10, None))[0], "notes.pdf");
         assert_eq!(names(&search(&s, "n.txt", 10, None))[0], "notes.txt");
@@ -354,7 +375,7 @@ mod tests {
 
     #[test]
     fn shallower_and_more_recent_rank_higher() {
-        let mut s = Store::new(vec![PathBuf::from(r"C:\u")]);
+        let mut s = Store::new(vec![abs("u")]);
         let d1 = s.upsert(ROOT_BIT, "a", &dir(), 1).0;
         let d2 = s.upsert(d1, "b", &dir(), 2).0;
         let d3 = s.upsert(d2, "c", &dir(), 3).0;
@@ -362,42 +383,42 @@ mod tests {
         s.upsert(ROOT_BIT, "todo.txt", &file(1, 1_600_000_000), 1);
         let hits = search(&s, "todo", 10, None);
         assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].path, PathBuf::from(r"C:\u\todo.txt"));
+        assert_eq!(hits[0].path, abs("u/todo.txt"));
 
         let now = unix_secs(SystemTime::now());
-        let mut s = store_from(r"C:\u", &["old/plan.md", "new/plan.md"]);
-        s.upsert_path(Path::new(r"C:\u\new\plan.md"), &file(1, now - 60)).then_some(()).unwrap();
+        let mut s = store_from("u", &["old/plan.md", "new/plan.md"]);
+        s.upsert_path(&abs("u/new/plan.md"), &file(1, now - 60)).then_some(()).unwrap();
         let hits = search(&s, "plan", 10, None);
-        assert_eq!(hits[0].parent_display, r"C:\u\new");
+        assert_eq!(hits[0].parent_display, shown("u/new"));
     }
 
     #[test]
     fn trailing_separator_prefers_directories() {
         // A file and a directory with the same name; the file is shallower.
-        let s = store_from(r"C:\u", &["src", "proj/src/"]);
+        let s = store_from("u", &["src", "proj/src/"]);
         let hits = search(&s, "src", 10, None);
         assert!(!hits[0].is_dir, "shallower wins without bias");
         let hits = search(&s, "src/", 10, None);
         assert!(hits[0].is_dir, "trailing separator favours directories");
         assert_eq!(hits[0].size, None);
-        assert_eq!(hits[0].path, PathBuf::from(r"C:\u\proj\src"));
+        assert_eq!(hits[0].path, abs("u/proj/src"));
     }
 
     #[test]
     fn multi_word_and_path_queries_match_ancestors() {
         let s = store_from(
-            r"C:\u",
+            "u",
             &["proj/sauron/src/main.rs", "proj/other/src/main.rs", "docs/design.md", "design/docs.md", "Final Report.docx"],
         );
         let hits = search(&s, "proj sauron src", 10, None);
         assert_eq!(hits.len(), 1, "{:?}", names(&hits));
-        assert_eq!(hits[0].path, PathBuf::from(r"C:\u\proj\sauron\src"));
+        assert_eq!(hits[0].path, abs("u/proj/sauron/src"));
         let hits = search(&s, "docs/design", 10, None);
-        assert_eq!(hits[0].path, PathBuf::from(r"C:\u\docs\design.md"), "{:?}", names(&hits));
+        assert_eq!(hits[0].path, abs("u/docs/design.md"), "{:?}", names(&hits));
         assert_eq!(hits[0].highlights, vec![0, 1, 2, 3, 4, 5]);
         let hits = search(&s, "sauron main", 10, None);
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].path, PathBuf::from(r"C:\u\proj\sauron\src\main.rs"));
+        assert_eq!(hits[0].path, abs("u/proj/sauron/src/main.rs"));
         // Both words in the name: primary pass, outranks the path pass.
         let hits = search(&s, "final report", 10, None);
         assert_eq!(names(&hits)[0], "Final Report.docx");
@@ -406,34 +427,71 @@ mod tests {
 
     #[test]
     fn unicode_names_get_char_indices() {
-        let s = store_from(r"C:\u", &["Übersicht Café.txt"]);
+        let s = store_from("u", &["Übersicht Café.txt"]);
         let hits = search(&s, "cafe", 10, None);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].highlights, vec![10, 11, 12, 13]);
     }
 
+    /// Both encodings of an accent are the same letter to macOS, whether in the name or typed.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn accents_match_in_both_encodings() {
+        let composed = "R\u{e9}sum\u{e9} \u{dc}ber.pdf";
+        let decomposed = "Re\u{301}sume\u{301} U\u{308}ber.pdf";
+        let s = store_from("u", &[&format!("a/{composed}"), &format!("b/{decomposed}"), "a/Resume plain.pdf"]);
+        for query in ["r\u{e9}sum\u{e9}", "re\u{301}sume\u{301}"] {
+            let hits = search(&s, query, 10, None);
+            assert_eq!(names(&hits), vec![composed, composed], "shown composed, and é only matches é");
+            for h in &hits {
+                assert_eq!(h.highlights, vec![0, 1, 2, 3, 4, 5], "char indices into the shown name");
+            }
+            let mut paths: Vec<_> = hits.iter().map(|h| h.path.clone()).collect();
+            paths.sort();
+            assert_eq!(paths, vec![abs("u/a").join(composed), abs("u/b").join(decomposed)], "exact names on disk");
+        }
+        assert_eq!(search(&s, "resume", 10, None).len(), 3, "a plain e matches all of them");
+        let exact = search(&s, composed, 10, None);
+        assert_eq!(exact.len(), 2);
+        assert_eq!(exact[0].score, exact[1].score, "no form is second class");
+        // Folder names too.
+        let s = store_from("u", &["Cafe\u{301}/menu.txt"]);
+        let hits = search(&s, "caf\u{e9} menu", 10, None);
+        assert_eq!(hits[0].parent_display, "/u/Caf\u{e9}");
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn packages_look_like_files() {
+        let mut s = Store::new(vec![abs("u")]);
+        let package = crate::meta::Meta { package: true, mtime: 1, ..Default::default() };
+        s.upsert(ROOT_BIT, "Tool.app", &package, 1);
+        let hits = search(&s, "tool", 10, None);
+        assert_eq!((hits[0].is_dir, hits[0].size), (false, None));
+    }
+
     #[test]
     fn home_is_shortened_to_tilde() {
-        let home = PathBuf::from(r"C:\Users\Me");
-        assert_eq!(display_parent(Path::new(r"c:\users\me\Documents\Work"), Some(&home)), r"~\Documents\Work");
+        let home = abs("Users/Me");
+        assert_eq!(display_parent(&abs("users/me/Documents/Work"), Some(&home)), if cfg!(windows) { r"~\Documents\Work" } else { "~/Documents/Work" });
         assert_eq!(display_parent(&home, Some(&home)), "~");
-        assert_eq!(display_parent(Path::new(r"D:\Data"), Some(&home)), r"D:\Data");
-        assert_eq!(display_parent(Path::new(r"D:\Data"), None), r"D:\Data");
+        assert_eq!(display_parent(&abs("Data"), Some(&home)), shown("Data"));
+        assert_eq!(display_parent(&abs("Data"), None), shown("Data"));
     }
 
     #[test]
     fn limit_and_empty_cases() {
-        let s = store_from(r"C:\u", &["a1.txt", "a2.txt", "a3.txt"]);
+        let s = store_from("u", &["a1.txt", "a2.txt", "a3.txt"]);
         assert_eq!(search(&s, "a", 2, None).len(), 2);
         assert_eq!(search(&s, "a", 0, None).len(), 0);
         assert_eq!(search(&s, "   ", 5, None).len(), 0);
         assert_eq!(search(&s, "zzz", 5, None).len(), 0);
-        assert_eq!(search(&Store::new(vec![PathBuf::from(r"C:\u")]), "a", 5, None).len(), 0);
+        assert_eq!(search(&Store::new(vec![abs("u")]), "a", 5, None).len(), 0);
     }
 
     /// Builds a realistic ~300k-entry synthetic tree.
     pub(crate) fn synthetic_store(n: usize) -> Store {
-        let mut s = Store::new(vec![PathBuf::from(r"C:\Users\me")]);
+        let mut s = Store::new(vec![abs("Users/me")]);
         let words = ["report", "invoice", "photo", "notes", "main", "index", "config", "readme", "design", "budget",
             "summary", "draft", "final", "backup", "screenshot", "lib", "test", "utils", "model", "plan"];
         let exts = ["pdf", "txt", "rs", "md", "png", "jpg", "docx", "xlsx", "json", "toml"];

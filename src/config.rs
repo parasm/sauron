@@ -1,8 +1,9 @@
-//! `%APPDATA%\Sauron\config.toml`. Edited by hand or through the Settings panel (Ctrl+,).
+//! `config.toml` in the data folder. Edited by hand or through the Settings panel (Ctrl+, / Cmd+,).
 
 use serde::{Deserialize, Serialize};
 
 use crate::platform::paths;
+use crate::platform::wording::per_os;
 use crate::theme::ThemeConfig;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -10,9 +11,10 @@ use crate::theme::ThemeConfig;
 pub struct Config {
     pub max_results: usize,
     pub hide_on_blur: bool,
-    /// Mirrors the Windows "Run" registry entry (the registry wins at startup).
+    /// Mirrors the login item (Windows: the "Run" registry entry), which wins at startup.
     pub launch_at_login: bool,
     /// Keep a taskbar button while Sauron runs (the Eye minimises instead of hiding).
+    /// On macOS: show Sauron in the Dock and Cmd+Tab, not just in the menu bar.
     pub show_in_taskbar: bool,
     pub fallbacks: Vec<String>,
     /// Custom aliases: item id (e.g. `app:…`, `sys:lock`) → alias typed in the bar.
@@ -57,12 +59,15 @@ pub struct GamingConfig {
     pub mouse_speed: u8,
     /// "Mouse: Gaming Profile" keeps Windows' "Enhance pointer precision".
     pub mouse_acceleration: bool,
+    /// Whether to list games on external and network disks too, for which macOS asks the user.
+    #[cfg(target_os = "macos")]
+    pub games_on_all_disks: bool,
 }
 
 impl Default for GamingConfig {
     fn default() -> Self {
         Self {
-            whitelist: ["discord.exe", "steam.exe", "spotify.exe"].map(String::from).to_vec(),
+            whitelist: per_os!(win: ["discord.exe", "steam.exe", "spotify.exe"], mac: ["Discord", "Steam", "Spotify"]).map(String::from).to_vec(),
             keep_foreground: true,
             only_background: false,
             night_brightness: 80,
@@ -71,6 +76,8 @@ impl Default for GamingConfig {
             night_hardware_percent: 40,
             mouse_speed: 10,
             mouse_acceleration: false,
+            #[cfg(target_os = "macos")]
+            games_on_all_disks: false,
         }
     }
 }
@@ -92,9 +99,7 @@ impl Default for ClipboardConfig {
             enabled: true,
             keep_days: 90,
             max_entries: 1000,
-            excluded_apps: ["1Password.exe", "KeePass.exe", "KeePassXC.exe", "Bitwarden.exe", "Dashlane.exe", "LastPass.exe", "Enpass.exe"]
-                .map(String::from)
-                .to_vec(),
+            excluded_apps: sauron_clipboard::DEFAULT_EXCLUDED_APPS.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }
@@ -124,7 +129,12 @@ impl Default for SnippetsConfig {
             expansion: true,
             mode: ExpansionMode::Immediately,
             expand_within_words: false,
-            disabled_apps: ["1Password.exe", "KeePass.exe", "KeePassXC.exe", "Bitwarden.exe"].map(String::from).to_vec(),
+            disabled_apps: per_os!(
+                win: ["1Password.exe", "KeePass.exe", "KeePassXC.exe", "Bitwarden.exe"],
+                mac: ["1Password", "KeePassXC", "Bitwarden", "Passwords", "Keychain Access"],
+            )
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -133,7 +143,7 @@ impl Default for SnippetsConfig {
 #[serde(default)]
 pub struct FilesConfig {
     pub enabled: bool,
-    /// Folders to index; empty = your user profile.
+    /// Folders to index; empty = your user folder.
     pub roots: Vec<String>,
     /// Extra ignore globs, e.g. `*.log`, `build/**`.
     pub extra_ignores: Vec<String>,
@@ -142,11 +152,25 @@ pub struct FilesConfig {
     pub respect_ignore_files: bool,
     /// Also show matching files in the root search (not just in Search Files).
     pub in_root_search: bool,
+    /// Whether to look into Desktop, Documents, Downloads and iCloud Drive too, for which macOS
+    /// asks the user. Unset until they have decided.
+    #[cfg(target_os = "macos")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protected_folders: Option<bool>,
 }
 
 impl Default for FilesConfig {
     fn default() -> Self {
-        Self { enabled: true, roots: Vec::new(), extra_ignores: Vec::new(), include_hidden: false, respect_ignore_files: true, in_root_search: true }
+        Self {
+            enabled: true,
+            roots: Vec::new(),
+            extra_ignores: Vec::new(),
+            include_hidden: false,
+            respect_ignore_files: true,
+            in_root_search: true,
+            #[cfg(target_os = "macos")]
+            protected_folders: None,
+        }
     }
 }
 
@@ -154,7 +178,7 @@ impl Default for FilesConfig {
 #[serde(default)]
 pub struct ScriptsConfig {
     pub enabled: bool,
-    /// Folders scanned for script commands; empty = `%APPDATA%\Sauron\scripts`.
+    /// Folders scanned for script commands; empty = `scripts` in the data folder.
     pub dirs: Vec<String>,
 }
 
@@ -262,7 +286,8 @@ impl Default for Config {
             max_results: 7,
             hide_on_blur: true,
             launch_at_login: false,
-            show_in_taskbar: true,
+            // Launchers live in the menu bar on macOS; a Dock icon is opt-in.
+            show_in_taskbar: per_os!(win: true, mac: false),
             fallbacks: vec!["g".into(), "yt".into(), "wiki".into()],
             aliases: Default::default(),
             favorites: Vec::new(),
@@ -288,7 +313,8 @@ impl Default for Shortcuts {
         Self {
             summon: "Alt+Space".into(),
             settings: "Ctrl+Alt+Comma".into(),
-            play_pause: "Ctrl+Alt+Space".into(),
+            // On macOS Ctrl+Alt+Space switches between keyboard layouts.
+            play_pause: per_os!(win: "Ctrl+Alt+Space", mac: "Ctrl+Alt+P").into(),
             next_track: "Ctrl+Alt+Right".into(),
             prev_track: "Ctrl+Alt+Left".into(),
             volume_up: "Ctrl+Alt+Up".into(),
@@ -326,13 +352,30 @@ fn default_quicklinks() -> Vec<Quicklink> {
     ]
 }
 
-const HEADER: &str = "\
+const HEADER: &str = per_os!(win: HEADER_WINDOWS, mac: HEADER_MACOS);
+
+#[cfg(windows)]
+const HEADER_WINDOWS: &str = "\
 # ─────────────────────────────────────────────────────────────
 #  Sauron configuration
 #  Easiest: press Ctrl+, while the Eye is open to use Settings.
 #  Hand edits: save, then tray icon → Reload config.
 #  Colours are \"#rrggbb\" or \"#rrggbbaa\". Shortcuts look like
 #  \"Alt+Space\", \"Ctrl+Shift+K\", \"F13\"; \"\" disables one.
+# ─────────────────────────────────────────────────────────────
+
+";
+
+#[cfg(target_os = "macos")]
+const HEADER_MACOS: &str = "\
+# ─────────────────────────────────────────────────────────────
+#  Sauron configuration
+#  Easiest: press Cmd+, while the Eye is open to use Settings.
+#  Hand edits: save, then menu bar icon → Reload config.
+#  Colours are \"#rrggbb\" or \"#rrggbbaa\". Shortcuts look like
+#  \"Alt+Space\", \"Shift+Cmd+K\", \"F13\" (Alt is the Option key);
+#  \"\" disables one. Letters and signs mean the key in that place
+#  on a US keyboard.
 # ─────────────────────────────────────────────────────────────
 
 ";

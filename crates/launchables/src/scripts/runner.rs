@@ -1,42 +1,44 @@
-//! Running a script without blocking: hidden console, Job Object for whole-tree
-//! cancellation, capped output capture, timeout.
+//! Running a script without blocking: whole-tree cancellation, capped output capture,
+//! timeout.
 //!
 //! Each run uses three short-lived threads: one reader per output pipe and a waiter
-//! that watches the process (and the cancel event / timeout) and assembles the
+//! that watches the process (and the cancel signal / timeout) and assembles the
 //! [`RunResult`]. Nothing here blocks the caller.
+//!
+//! Three things are up to the system, behind the same names in `win.rs` and `mac.rs`:
+//!
+//! * `Tree`: the running script with everything it starts. Dropping it ends them all,
+//!   unless it was released after a normal exit.
+//! * `CancelSignal`: ends a `Tree::wait` from another thread.
+//! * `OutputPipe`: an output pipe whose blocking read can be ended from another thread.
 
-use std::fs::File;
-use std::io::Read;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
-use std::os::windows::process::{ChildExt, CommandExt};
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::IO::CancelIoEx;
-use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-};
-use windows::Win32::System::Threading::{
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateEventW, INFINITE, ResumeThread, SetEvent, WaitForMultipleObjects,
-};
-use windows::core::PCWSTR;
-
 use super::{ScriptCommand, ansi};
+use crate::os::{decode_output, fresh_path, prepare_environment};
 use crate::util::{lock, percent_encode};
-use crate::win::{decode_output, fresh_path};
+
+#[cfg(target_os = "macos")]
+mod mac;
+#[cfg(windows)]
+mod win;
+
+#[cfg(target_os = "macos")]
+use mac::{CancelSignal, OutputPipe, Tree};
+#[cfg(windows)]
+use win::{CancelSignal, OutputPipe, Tree};
 
 /// Per-stream capture cap (1 MB). Output beyond it is read and discarded so the
 /// script never blocks on a full pipe; [`RunResult::stdout_truncated`] records it.
 pub const OUTPUT_LIMIT: usize = 1024 * 1024;
 
-/// Grace period for the pipe readers after the process has exited; a detached
-/// grandchild that inherited the pipes would otherwise keep them open forever.
+/// Grace period for the pipe readers, both together, after the process has exited; a
+/// detached grandchild that inherited the pipes would otherwise keep them open forever.
 const READER_GRACE: Duration = Duration::from_millis(1500);
 
 /// Called (from a worker thread) when a result becomes available, so a UI can
@@ -96,7 +98,7 @@ pub enum RunError {
     Interpreter(String),
     /// A required argument (0-based index) was empty.
     MissingArgument(usize),
-    /// `CreateProcess` failed.
+    /// The system could not start the process.
     Spawn {
         /// The interpreter that was launched.
         program: PathBuf,
@@ -128,8 +130,9 @@ impl std::error::Error for RunError {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunResult {
     /// The interpreter's exit code; `None` when the run was cancelled or timed out.
+    /// On macOS a script ended by a signal counts as 128 + signal, as in a shell.
     pub exit_code: Option<i32>,
-    /// Captured standard output (UTF-8, lossy; OEM code page decoded when needed).
+    /// Captured standard output (UTF-8, lossy; on Windows OEM code page decoded when needed).
     pub stdout: String,
     /// Captured standard error.
     pub stderr: String,
@@ -186,7 +189,7 @@ impl RunResult {
 }
 
 /// A running (or finished) script. Dropping the handle does not stop the script;
-/// call [`RunHandle::cancel`] for that.
+/// call [`RunHandle::cancel`] for that. Quitting the app does stop it.
 pub struct RunHandle {
     shared: Arc<Shared>,
 }
@@ -195,7 +198,7 @@ struct Shared {
     result: Mutex<Option<RunResult>>,
     done: Condvar,
     cancel_requested: AtomicBool,
-    cancel_event: Arc<KernelHandle>,
+    cancel: CancelSignal,
     started: Instant,
     pid: u32,
 }
@@ -225,11 +228,10 @@ impl RunHandle {
 
     /// Kills the script and every process it started. Safe to call more than once or
     /// after the script finished. The result arrives shortly after, with `cancelled`.
+    /// (On macOS the script gets `SIGTERM` and half a second to clean up first.)
     pub fn cancel(&self) {
         if !self.shared.cancel_requested.swap(true, Ordering::SeqCst) {
-            unsafe {
-                let _ = SetEvent(self.shared.cancel_event.get());
-            }
+            self.shared.cancel.set();
         }
     }
 
@@ -252,73 +254,6 @@ impl RunHandle {
 impl std::fmt::Debug for RunHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RunHandle").field("pid", &self.shared.pid).field("running", &self.is_running()).finish()
-    }
-}
-
-/// An owned kernel handle, closed on drop. Handles are process-wide tokens, so
-/// moving them between threads is sound.
-struct KernelHandle(isize);
-
-unsafe impl Send for KernelHandle {}
-unsafe impl Sync for KernelHandle {}
-
-impl KernelHandle {
-    fn get(&self) -> HANDLE {
-        HANDLE(self.0 as *mut _)
-    }
-}
-
-impl Drop for KernelHandle {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = CloseHandle(self.get());
-        }
-    }
-}
-
-/// A Job Object with `KILL_ON_JOB_CLOSE`: closing the last handle kills every
-/// process still inside it, so a crashing launcher cannot leak script trees either.
-struct Job(KernelHandle);
-
-impl Job {
-    fn new() -> windows::core::Result<Self> {
-        unsafe {
-            let handle = CreateJobObjectW(None, PCWSTR::null())?;
-            let job = Self(KernelHandle(handle.0 as isize));
-            let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )?;
-            Ok(job)
-        }
-    }
-
-    fn assign(&self, child: &Child) -> windows::core::Result<()> {
-        unsafe { AssignProcessToJobObject(self.0.get(), HANDLE(child.as_raw_handle())) }
-    }
-
-    fn terminate(&self) {
-        unsafe {
-            let _ = TerminateJobObject(self.0.get(), 1);
-        }
-    }
-
-    /// Clears `KILL_ON_JOB_CLOSE` so processes the script deliberately left running
-    /// (`Start-Process notepad`, `start https://…`) survive the handle being closed.
-    fn release(&self) {
-        unsafe {
-            let info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            let _ = SetInformationJobObject(
-                self.0.get(),
-                JobObjectExtendedLimitInformation,
-                (&raw const info).cast(),
-                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            );
-        }
     }
 }
 
@@ -345,11 +280,16 @@ pub(crate) fn marshal_args(command: &ScriptCommand, args: &[String]) -> Result<V
 
 /// Starts `command` with `args` (one value per declared argument) and returns at once.
 ///
-/// The interpreter runs with `CREATE_NO_WINDOW` inside a Job Object, in
-/// [`ScriptCommand::working_dir`], with stdin closed and a fresh `PATH`.
+/// The interpreter runs in the background in [`ScriptCommand::working_dir`], with stdin
+/// closed and a fresh `PATH`: on Windows with `CREATE_NO_WINDOW` inside a Job Object, on
+/// macOS in a session (and process group) of its own.
 pub fn run(command: &ScriptCommand, args: &[String], options: RunOptions) -> Result<RunHandle, RunError> {
     let invocation = command.interpreter.invocation(&command.path).map_err(RunError::Interpreter)?;
     let args = marshal_args(command, args)?;
+    if args.iter().any(|arg| arg.contains('\0')) {
+        let source = std::io::Error::new(std::io::ErrorKind::InvalidInput, "an argument contains a NUL character");
+        return Err(RunError::Spawn { program: invocation.program, source });
+    }
 
     let mut cmd = Command::new(&invocation.program);
     cmd.args(&invocation.args)
@@ -357,69 +297,38 @@ pub fn run(command: &ScriptCommand, args: &[String], options: RunOptions) -> Res
         .args(&args)
         .current_dir(command.working_dir())
         .env("PATH", fresh_path())
-        .env("SAURON_SCRIPT_ID", &command.id)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0 | CREATE_SUSPENDED.0);
+        .env("SAURON_SCRIPT_ID", &command.id);
+    prepare_environment(&mut cmd);
     for (key, value) in &options.env {
         cmd.env(key, value);
     }
+    start(cmd, &command.title, options.timeout, options.notify)
+        .map_err(|source| RunError::Spawn { program: invocation.program, source })
+}
+
+/// Starts any program (given with its absolute path) the way [`run`] starts scripts: no input,
+/// output captured. `title` is for the log.
+pub(crate) fn start(mut cmd: Command, title: &str, timeout: Duration, notify: Option<Notify>) -> std::io::Result<RunHandle> {
+    let cancel = CancelSignal::new()?;
     let started = Instant::now();
-    let mut child = cmd.spawn().map_err(|source| RunError::Spawn { program: invocation.program.clone(), source })?;
-
-    // Assign to the job while still suspended, so no grandchild can escape it.
-    let job = match Job::new().and_then(|job| job.assign(&child).map(|()| job)) {
-        Ok(job) => Some(job),
-        Err(e) => {
-            log::warn!("{}: no job object for script ({e}); cancel will only kill the interpreter", command.title);
-            None
-        }
-    };
-    unsafe {
-        if ResumeThread(HANDLE(child.main_thread_handle().as_raw_handle())) == u32::MAX {
-            let _ = child.kill();
-            return Err(RunError::Spawn {
-                program: invocation.program,
-                source: std::io::Error::other("ResumeThread failed"),
-            });
-        }
-    }
-
-    let cancel_event = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }
-        .map(|h| KernelHandle(h.0 as isize))
-        .map_err(|e| RunError::Spawn { program: invocation.program.clone(), source: std::io::Error::other(e.to_string()) });
-    let cancel_event = match cancel_event {
-        Ok(h) => Arc::new(h),
-        Err(e) => {
-            let _ = child.kill();
-            return Err(e);
-        }
-    };
-
+    // From here on, an early return drops the tree, which ends whatever was started.
+    let mut tree = Tree::spawn(&mut cmd, title)?;
     let shared = Arc::new(Shared {
         result: Mutex::new(None),
         done: Condvar::new(),
         cancel_requested: AtomicBool::new(false),
-        cancel_event,
+        cancel,
         started,
-        pid: child.id(),
+        pid: tree.pid(),
     });
-
-    let stdout = child.stdout.take().map(|p| Arc::new(File::from(OwnedHandle::from(p))));
-    let stderr = child.stderr.take().map(|p| Arc::new(File::from(OwnedHandle::from(p))));
-    let out_reader = stdout.as_ref().map(|f| spawn_reader("sauron-script-stdout", Arc::clone(f)));
-    let err_reader = stderr.as_ref().map(|f| spawn_reader("sauron-script-stderr", Arc::clone(f)));
+    let (stdout, stderr) = tree.take_output()?;
+    let stdout = Reader::spawn("sauron-script-stdout", stdout)?;
+    let stderr = Reader::spawn("sauron-script-stderr", stderr)?;
 
     let waiter_shared = Arc::clone(&shared);
-    let title = command.title.clone();
-    // Shared with the error path below: if the supervisor thread cannot start, the
-    // job is dropped there and KILL_ON_JOB_CLOSE takes the process down.
-    let job = Arc::new(Mutex::new(job));
-    let waiter_job = Arc::clone(&job);
-    let spawned = std::thread::Builder::new().name("sauron-script-wait".into()).spawn(move || {
-        let job = lock(&waiter_job).take();
-        let result = supervise(child, job, &waiter_shared, options.timeout, (stdout, out_reader), (stderr, err_reader));
+    let title = title.to_owned();
+    std::thread::Builder::new().name("sauron-script-wait".into()).spawn(move || {
+        let result = supervise(tree, &waiter_shared, timeout, stdout, stderr);
         log::debug!(
             "script {title:?} finished: exit={:?} timed_out={} cancelled={} in {:?}",
             result.exit_code,
@@ -429,33 +338,44 @@ pub fn run(command: &ScriptCommand, args: &[String], options: RunOptions) -> Res
         );
         *lock(&waiter_shared.result) = Some(result);
         waiter_shared.done.notify_all();
-        if let Some(notify) = options.notify {
+        if let Some(notify) = notify {
             notify();
         }
-    });
-    if let Err(e) = spawned {
-        // Could not start the supervisor: make sure nothing is left running.
-        if let Some(job) = lock(&job).take() {
-            job.terminate();
-        }
-        return Err(RunError::Spawn { program: invocation.program, source: e });
-    }
+    })?;
     Ok(RunHandle { shared })
 }
 
-type Capture = Arc<Mutex<(Vec<u8>, bool)>>;
-type Pipe = (Option<Arc<File>>, Option<(Capture, JoinHandle<()>)>);
+/// Why `Tree::wait` came back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Ending {
+    /// The interpreter ended by itself.
+    Exited,
+    /// The [`CancelSignal`] was set.
+    Cancelled,
+    /// The time was up.
+    TimedOut,
+    /// Waiting didn't work; the script is ended to be safe.
+    Failed,
+}
 
-/// Reads a pipe to EOF into a capped buffer (the flag records truncation).
-fn spawn_reader(name: &str, file: Arc<File>) -> (Capture, JoinHandle<()>) {
-    let capture: Capture = Arc::new(Mutex::new((Vec::new(), false)));
-    let sink = Arc::clone(&capture);
-    let thread = std::thread::Builder::new()
-        .name(name.into())
-        .spawn(move || {
+/// Collects what a script writes to one of its output pipes.
+struct Reader {
+    pipe: Arc<OutputPipe>,
+    /// The first [`OUTPUT_LIMIT`] bytes, and whether there were more.
+    capture: Arc<Mutex<(Vec<u8>, bool)>>,
+    thread: JoinHandle<()>,
+}
+
+impl Reader {
+    /// Reads the pipe to its end on a thread of its own.
+    fn spawn(name: &str, pipe: OutputPipe) -> std::io::Result<Self> {
+        let pipe = Arc::new(pipe);
+        let capture = Arc::new(Mutex::new((Vec::new(), false)));
+        let (source, sink) = (Arc::clone(&pipe), Arc::clone(&capture));
+        let thread = std::thread::Builder::new().name(name.into()).spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
-                match (&*file).read(&mut buf) {
+                match source.read(&mut buf) {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let mut guard = lock(&sink);
@@ -467,39 +387,49 @@ fn spawn_reader(name: &str, file: Arc<File>) -> (Capture, JoinHandle<()>) {
                     }
                 }
             }
-        })
-        .expect("spawn pipe reader thread");
-    (capture, thread)
+        })?;
+        Ok(Self { pipe, capture, thread })
+    }
+
+    /// The captured text and whether it was cut. Waits for the end of the output, but not
+    /// beyond `deadline`.
+    fn collect(self, deadline: Instant) -> (String, bool) {
+        while !self.thread.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !self.thread.is_finished() {
+            log::debug!("script output pipe still open after exit (detached child?); cancelling read");
+            self.pipe.cancel_read();
+        }
+        let _ = self.thread.join();
+        let (bytes, truncated) = std::mem::take(&mut *lock(&self.capture));
+        (decode_output(&bytes), truncated)
+    }
 }
 
 /// Waits for exit, cancel or timeout; kills the tree when needed; collects output.
-fn supervise(mut child: Child, job: Option<Job>, shared: &Shared, timeout: Duration, stdout: Pipe, stderr: Pipe) -> RunResult {
-    let process = HANDLE(child.as_raw_handle());
-    let timeout_ms = if timeout.is_zero() { INFINITE } else { timeout.as_millis().min(u128::from(INFINITE - 1)) as u32 };
-    let wait = unsafe { WaitForMultipleObjects(&[process, shared.cancel_event.get()], false, timeout_ms) };
-    let exited = wait == WAIT_OBJECT_0;
+fn supervise(mut tree: Tree, shared: &Shared, timeout: Duration, stdout: Reader, stderr: Reader) -> RunResult {
+    let ending = tree.wait(&shared.cancel, (!timeout.is_zero()).then_some(timeout));
+    let exited = ending == Ending::Exited;
     let cancelled = !exited && shared.cancel_requested.load(Ordering::SeqCst);
-    let timed_out = !exited && !cancelled && wait == WAIT_TIMEOUT;
+    let timed_out = !cancelled && ending == Ending::TimedOut;
     if !exited {
-        match &job {
-            Some(job) => job.terminate(),
-            None => {
-                let _ = child.kill();
-            }
-        }
+        tree.kill();
     }
-    let status = child.wait().ok();
+    let exit_code = tree.exit_code();
     let duration = shared.started.elapsed();
 
-    let (stdout, stdout_truncated) = collect(stdout);
-    let (stderr, stderr_truncated) = collect(stderr);
-    if exited && let Some(job) = &job {
+    // One deadline: whoever keeps one pipe open usually has the other one too.
+    let deadline = Instant::now() + READER_GRACE;
+    let (stdout, stdout_truncated) = stdout.collect(deadline);
+    let (stderr, stderr_truncated) = stderr.collect(deadline);
+    if exited {
         // Normal exit: whatever the script started on purpose may keep running.
-        job.release();
+        tree.release();
     }
-    drop(job); // After a kill, KILL_ON_JOB_CLOSE makes sure nothing survives this point.
+    drop(tree); // After a kill, this makes sure nothing survives this point.
     RunResult {
-        exit_code: if exited { status.and_then(|s| s.code()) } else { None },
+        exit_code: if exited { exit_code } else { None },
         stdout,
         stderr,
         duration,
@@ -508,24 +438,4 @@ fn supervise(mut child: Child, job: Option<Job>, shared: &Shared, timeout: Durat
         stdout_truncated,
         stderr_truncated,
     }
-}
-
-/// Joins a reader thread, cancelling its blocked read after [`READER_GRACE`].
-fn collect((file, reader): Pipe) -> (String, bool) {
-    let Some((capture, thread)) = reader else { return (String::new(), false) };
-    let deadline = Instant::now() + READER_GRACE;
-    while !thread.is_finished() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    if !thread.is_finished()
-        && let Some(file) = &file
-    {
-        log::debug!("script output pipe still open after exit (detached child?); cancelling read");
-        unsafe {
-            let _ = CancelIoEx(HANDLE(file.as_raw_handle()), None);
-        }
-    }
-    let _ = thread.join();
-    let (bytes, truncated) = std::mem::take(&mut *lock(&capture));
-    (decode_output(&bytes), truncated)
 }

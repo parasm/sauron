@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
@@ -26,3 +26,32 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+sauron-mac = { path = "../mac" }
+# Counts what the Left arrow counts (already in the tree through nucleo-matcher).
+unicode-segmentation = "1"
+
+# The event tap; everything else goes through sauron-mac.
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "CFDate", "CFMachPort", "CFRunLoop", "CFString"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = ["std", "CGEvent", "CGEventTypes", "CGRemoteOperation", "bitflags", "libc"]
+
+# Only to keep App Nap away while the expander listens.
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "NSProcessInfo", "NSString", "bitflags"]
+
+# Tests make keyboard events (which they never post).
+[target.'cfg(target_os = "macos")'.dev-dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = ["CGEventSource"]

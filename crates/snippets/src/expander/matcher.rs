@@ -2,7 +2,7 @@
 //!
 //! The keyboard hook turns key events into [`Input`]s and feeds them to a [`Matcher`], which keeps
 //! the characters of the word being typed and answers with an [`Expansion`] when a keyword is
-//! complete. Nothing here touches Windows, so every rule is unit-tested.
+//! complete. Nothing here touches the operating system, so every rule is unit-tested.
 
 use std::fmt;
 
@@ -65,7 +65,8 @@ pub enum Input {
     /// Backspace: the last typed character is gone.
     Backspace,
     /// Anything that ends the word being typed: Esc, arrows, Home/End/PgUp/PgDn/Delete, a Ctrl/Alt/Win
-    /// chord, a mouse click or a foreground-window change.
+    /// (on macOS ⌃/⌘) chord, a mouse click or a foreground-window change; on macOS also a character key
+    /// that repeats because it is held down.
     Reset,
 }
 

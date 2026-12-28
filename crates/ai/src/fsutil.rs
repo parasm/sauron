@@ -1,8 +1,11 @@
 //! Small file-system helpers shared by the stores.
 
 use std::collections::hash_map::RandomState;
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
-use std::io::Write;
+use std::io::{self, Write};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -31,14 +34,36 @@ pub(crate) fn valid_id(id: &str) -> bool {
         && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
+/// Creates `dir` and its missing parents. On macOS (and other Unix systems) only the user can open
+/// the new ones; on Windows they inherit that from the profile folder. An existing directory is
+/// left as it is.
+pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
+    let mut builder = DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).map_err(|e| Error::Store(format!("Couldn't create {}: {e}", dir.display())))
+}
+
+/// Creates a new file only the user can read (0600 on Unix, where files are otherwise readable by
+/// every account on the machine; inherited from the profile folder on Windows).
+fn create_private_file(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path)
+}
+
 /// Writes `bytes` to `path` atomically: temp file in the same directory, flush to disk, rename.
-/// A crash leaves either the old file or the new one, never a torn write.
+/// A crash leaves either the old file or the new one, never a torn write. The result is private to
+/// the user (chats and prompts are), even if it replaces a file that wasn't.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let dir = path.parent().ok_or_else(|| Error::Store(format!("Invalid path {}", path.display())))?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = dir.join(format!(".{name}.{}.tmp", new_id()));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::File::create(&tmp)?;
+    let write = || -> io::Result<()> {
+        let mut f = create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
@@ -100,5 +125,25 @@ pub(crate) mod tests {
         let names: Vec<_> = std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![std::ffi::OsString::from("x.json")]);
         assert!(atomic_write(&dir.0.join("missing-dir").join("y.json"), b"z").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_and_directories_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let tmp = TempDir::new("private");
+        let dir = tmp.0.join("data").join("chats");
+        create_private_dir(&dir).unwrap();
+        create_private_dir(&dir).unwrap(); // existing is fine
+        assert_eq!((mode(&tmp.0.join("data")), mode(&dir)), (0o700, 0o700));
+
+        let path = dir.join("x.json");
+        atomic_write(&path, b"one").unwrap();
+        assert_eq!(mode(&path), 0o600);
+        // A file from elsewhere (say, copied from another computer) becomes private when replaced.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write(&path, b"two").unwrap();
+        assert_eq!((mode(&path), std::fs::read(&path).unwrap()), (0o600, b"two".to_vec()));
     }
 }

@@ -1,5 +1,6 @@
 //! The in-memory history: ordering, de-duplication, retention and search. No I/O.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -82,6 +83,11 @@ impl Record {
             && self.image == other.image
     }
 
+    /// Whether there are blobs belonging to this entry.
+    pub fn has_blobs(&self) -> bool {
+        self.payload || self.kind == ClipKind::Image
+    }
+
     fn haystack(&self) -> String {
         let mut s = String::new();
         if let Some(t) = &self.title {
@@ -119,6 +125,38 @@ impl Item {
     }
 }
 
+/// Deleting several entries at once. A value rather than a closure, so that it can also be applied
+/// to entries that are still being loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Removal {
+    /// Everything, or everything but the pinned entries.
+    All { keep_pinned: bool },
+    /// Unpinned entries copied at this time (ms) or later.
+    Since(u64),
+}
+
+impl Removal {
+    pub fn applies_to(self, rec: &Record) -> bool {
+        match self {
+            Removal::All { keep_pinned } => !(keep_pinned && rec.pinned),
+            Removal::Since(cutoff) => !rec.pinned && rec.copied_at_ms >= cutoff,
+        }
+    }
+}
+
+/// What becomes of an entry recorded before the stored history was loaded ([`History::plan_merge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fate {
+    /// It stays, under this id (its own, unless a stored entry has the same).
+    Keep(u64),
+    /// The stored entry with this id has the same content and takes its place at the top.
+    Renews(u64),
+    /// The same, but the stored entry stays where it is.
+    Repeats(u64),
+    /// It is lost: its content couldn't be written to disk.
+    Drop,
+}
+
 /// Entries, newest first.
 #[derive(Default)]
 pub(crate) struct History {
@@ -130,6 +168,79 @@ impl History {
     pub fn from_records(records: Vec<Record>, next_id: u64) -> Self {
         let max = records.iter().map(|r| r.id).max().unwrap_or(0);
         Self { items: records.into_iter().map(Item::new).collect(), next_id: next_id.max(max + 1).max(1) }
+    }
+
+    /// An empty history whose ids start at `id`.
+    pub fn starting_at(id: u64) -> Self {
+        Self { items: Vec::new(), next_id: id }
+    }
+
+    /// Decides what happens to this session's entries when a stored history is merged in. `seed` is
+    /// the entry that was on the clipboard at start-up: it isn't newly copied, so it doesn't
+    /// move its stored twin to the top.
+    pub fn plan_merge(&self, stored: &[Record], next_id: u64, seed: Option<u64>) -> HashMap<u64, Fate> {
+        let taken: HashSet<u64> = stored.iter().map(|r| r.id).collect();
+        let mut free = taken.iter().max().map_or(1, |max| max + 1).max(next_id).max(self.next_id());
+        self.records()
+            .map(|rec| {
+                let twin = stored.iter().find(|s| s.same_content(rec)).map(|s| s.id);
+                let fate = match twin {
+                    Some(id) if seed == Some(rec.id) => Fate::Repeats(id),
+                    Some(id) => Fate::Renews(id),
+                    None if taken.contains(&rec.id) => {
+                        free += 1;
+                        Fate::Keep(free - 1)
+                    }
+                    None => Fate::Keep(rec.id),
+                };
+                (rec.id, fate)
+            })
+            .collect()
+    }
+
+    /// Puts a stored history behind this session's entries, as [planned](Self::plan_merge). Entries
+    /// that aren't in the plan any more were deleted in the meantime.
+    pub fn merge(&mut self, stored: Vec<Record>, next_id: u64, plan: &HashMap<u64, Fate>) {
+        let own_next = self.next_id();
+        let mut stored: Vec<Option<Record>> = stored.into_iter().map(Some).collect();
+        let mut front = Vec::new();
+        for Item { mut rec, .. } in std::mem::take(&mut self.items) {
+            let (twin, renews) = match plan.get(&rec.id) {
+                Some(Fate::Keep(id)) => {
+                    rec.id = *id;
+                    front.push(rec);
+                    continue;
+                }
+                Some(Fate::Renews(id)) => (*id, true),
+                Some(Fate::Repeats(id)) => (*id, false),
+                Some(Fate::Drop) | None => continue,
+            };
+            let Some(slot) = stored.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.id == twin)) else {
+                // The twin was deleted since the plan was made, and this entry was not.
+                if stored.iter().flatten().all(|s| s.id != rec.id) {
+                    front.push(rec);
+                }
+                continue;
+            };
+            if let Some(old) = slot {
+                // What the user did to the new entry in the meantime counts.
+                old.pinned |= rec.pinned;
+                old.title = rec.title.take().or(old.title.take());
+                if renews {
+                    old.copied_at_ms = rec.copied_at_ms;
+                    old.source_app = rec.source_app.take().or(old.source_app.take());
+                    front.extend(slot.take());
+                }
+            }
+        }
+        front.extend(stored.into_iter().flatten());
+        *self = Self::from_records(front, next_id.max(own_next));
+    }
+
+    /// Removes the oldest unpinned entry that has blobs, to make room.
+    pub fn evict_oldest_with_blobs(&mut self) -> Option<Record> {
+        let pos = self.items.iter().rposition(|i| !i.rec.pinned && i.rec.has_blobs())?;
+        Some(self.items.remove(pos).rec)
     }
 
     pub fn records(&self) -> impl Iterator<Item = &Record> {
@@ -421,7 +532,8 @@ pub(crate) mod tests {
         let mut rec = text_rec(1, "x", 1);
         rec.kind = ClipKind::Files;
         rec.text = None;
-        rec.files = vec![PathBuf::from(r"C:\Reports\budget-2026.xlsx"), PathBuf::from(r"C:\Reports\notes.md")];
+        let folder = PathBuf::from(if cfg!(windows) { r"C:\Reports" } else { "/Reports" });
+        rec.files = vec![folder.join("budget-2026.xlsx"), folder.join("notes.md")];
         rec.preview = "budget-2026.xlsx, notes.md".into();
         h.push_front(rec);
         h.push_front(text_rec(2, "unrelated", 2));
@@ -438,6 +550,114 @@ pub(crate) mod tests {
         assert_eq!(h.get(1).unwrap().title, None);
         assert!(!h.set_title(42, None));
         assert!(!h.set_pinned(42, true));
+    }
+
+    #[test]
+    fn removals() {
+        let mut rec = text_rec(1, "a", 1_000);
+        assert!(Removal::All { keep_pinned: true }.applies_to(&rec));
+        assert!(Removal::Since(1_000).applies_to(&rec) && !Removal::Since(1_001).applies_to(&rec));
+        rec.pinned = true;
+        assert!(!Removal::All { keep_pinned: true }.applies_to(&rec));
+        assert!(Removal::All { keep_pinned: false }.applies_to(&rec));
+        assert!(!Removal::Since(0).applies_to(&rec));
+    }
+
+    #[test]
+    fn eviction_takes_the_oldest_with_blobs() {
+        let mut h = history(&["a", "b", "c", "d"]);
+        for id in [1, 2, 3] {
+            h.items.iter_mut().find(|i| i.rec.id == id).unwrap().rec.payload = id != 1;
+        }
+        h.set_pinned(2, true);
+        assert_eq!(h.evict_oldest_with_blobs().map(|r| r.id), Some(3));
+        assert!(h.evict_oldest_with_blobs().is_none());
+        assert_eq!(ids(&h.newest(None, 0)), vec![4, 2, 1]);
+    }
+
+    /// Merges the way the store thread does, returning (id, text) newest first.
+    fn merged(session: &mut History, stored: Vec<Record>, next_id: u64, seed: Option<u64>) -> Vec<(u64, String)> {
+        let plan = session.plan_merge(&stored, next_id, seed);
+        session.merge(stored, next_id, &plan);
+        session.newest(None, 0).into_iter().map(|e| (e.id, e.text.unwrap())).collect()
+    }
+
+    fn stored() -> Vec<Record> {
+        vec![text_rec(7, "new", 700), text_rec(5, "mid", 500), text_rec(2, "old", 200)]
+    }
+
+    #[test]
+    fn merging_puts_the_session_in_front() {
+        let mut h = History::starting_at(1_000);
+        for (text, at) in [("first", 10_000), ("second", 11_000)] {
+            let id = h.alloc_id();
+            h.push_front(text_rec(id, text, at));
+        }
+        let all = merged(&mut h, stored(), 9, None);
+        let expected = [(1_001, "second"), (1_000, "first"), (7, "new"), (5, "mid"), (2, "old")];
+        assert_eq!(all, expected.map(|(id, t)| (id, t.to_owned())));
+        assert_eq!(h.next_id(), 1_002, "ids are never reused");
+        // Nothing stored, nothing recorded.
+        assert_eq!(merged(&mut h, Vec::new(), 1, None).len(), 5);
+        assert_eq!(merged(&mut History::starting_at(1_000), stored(), 9, None).len(), 3);
+    }
+
+    #[test]
+    fn merging_recognises_content_copied_again() {
+        let mut h = History::starting_at(1_000);
+        let mut again = text_rec(1_000, "old", 10_000);
+        again.source_app = Some("code.exe".into());
+        h.push_front(again);
+        h.set_pinned(1_000, true);
+        let all = merged(&mut h, stored(), 9, None);
+        assert_eq!(all.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [2, 7, 5], "the stored entry moves to the top");
+        let old = h.get(2).unwrap();
+        assert_eq!((old.copied_at_ms, old.source_app.as_deref(), old.pinned), (10_000, Some("code.exe"), true));
+
+        // What was on the clipboard at start-up isn't new.
+        let mut h = History::starting_at(1_000);
+        h.push_front(text_rec(1_000, "mid", 10_000));
+        h.set_title(1_000, Some("Named".into()));
+        let all = merged(&mut h, stored(), 9, Some(1_000));
+        assert_eq!(all.iter().map(|(id, _)| *id).collect::<Vec<_>>(), [7, 5, 2]);
+        let mid = h.get(5).unwrap();
+        assert_eq!((mid.copied_at_ms, mid.title.as_deref()), (500, Some("Named")));
+    }
+
+    #[test]
+    fn merging_resolves_equal_ids() {
+        // The clock went back, so this session's ids collide with stored ones.
+        let mut h = History::starting_at(5);
+        for text in ["x", "y", "z"] {
+            let id = h.alloc_id();
+            h.push_front(text_rec(id, text, 10_000));
+        }
+        let all = merged(&mut h, stored(), 9, None);
+        let mut seen: Vec<u64> = all.iter().map(|(id, _)| *id).collect();
+        assert_eq!(all.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["z", "y", "x", "new", "mid", "old"]);
+        assert_eq!(all[1].0, 6, "a free id is kept");
+        assert_eq!(all[3].0, 7, "stored ids stay");
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 6);
+        assert!(h.next_id() > *seen.last().unwrap());
+    }
+
+    #[test]
+    fn merging_respects_deletions_and_failures() {
+        let mut h = History::starting_at(1_000);
+        for text in ["deleted", "unwritable", "old", "kept"] {
+            let id = h.alloc_id();
+            h.push_front(text_rec(id, text, 10_000));
+        }
+        let mut plan = h.plan_merge(&stored(), 9, None);
+        assert_eq!(plan[&1_002], Fate::Renews(2));
+        h.remove(1_000);
+        plan.insert(1_001, Fate::Drop);
+        // The stored twin of "old" was deleted as well: the new copy stands for itself.
+        let rest: Vec<Record> = stored().into_iter().filter(|r| r.id != 2).collect();
+        h.merge(rest, 9, &plan);
+        assert_eq!(ids(&h.newest(None, 0)), vec![1_003, 1_002, 7, 5]);
     }
 
     #[test]

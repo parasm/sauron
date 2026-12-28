@@ -1,0 +1,116 @@
+[package]
+name = "sauron-mac"
+version = "0.1.0"
+edition = "2024"
+description = "Shared macOS plumbing for Sauron: windows, activation, keystrokes, permissions, icons, pasteboard, Keychain, processes, AppleScript and displays (macOS 13+)."
+license = "MIT"
+publish = false
+
+# Everything is macOS-only: on other systems this is an empty crate without dependencies.
+[target.'cfg(target_os = "macos")'.dependencies]
+bitflags = "2"
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "alloc", "objc2"] }
+libc = "0.2"
+objc2 = { version = "0.6", features = ["std"] }
+# `get`/`set`/`delete` of generic passwords only (see src/keychain.rs).
+security-framework = { version = "3", default-features = false, features = ["OSX_10_15"] }
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "NSArray",
+    "NSData",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSObject",
+    "NSString",
+    "NSURL",
+    "NSValue",
+    "objc2-core-foundation",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "bitflags",
+    "libc",
+    "NSBitmapImageRep",
+    "NSEvent",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSPasteboard",
+    "NSPasteboardItem",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSWorkspace",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-uniform-type-identifiers",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-application-services]
+version = "0.3"
+default-features = false
+features = ["std", "HIServices", "AXError", "AXUIElement", "AXValue", "bitflags", "libc", "objc2"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "CFArray",
+    "CFBase",
+    "CFCGTypes",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "bitflags",
+    "objc2",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = [
+    "std",
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGImage",
+    "CGRemoteOperation",
+    "CGWindow",
+    "bitflags",
+    "libc",
+    "objc2",
+]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-uniform-type-identifiers]
+version = "0.3"
+default-features = false
+features = ["std", "UTType", "UTCoreTypes"]
+
+# The tests that need a running main loop (keyboard layout, NSScreen, our own window).
+[target.'cfg(target_os = "macos")'.dev-dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = ["NSApplication", "NSResponder", "NSText", "NSTextView", "NSView", "NSWindow"]
+
+[[test]]
+name = "main_thread"
+harness = false

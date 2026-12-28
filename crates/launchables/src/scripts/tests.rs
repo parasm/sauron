@@ -3,52 +3,28 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::metadata::{icon_for_tests, keys_for_tests};
+use super::metadata::{Platform, icon_for_tests, keys_for_tests};
 use super::runner::marshal_args;
 use super::*;
+use crate::util::TempDir;
+
+/// The scripts these tests run, as batch files and PowerShell or as shell scripts that do the
+/// same, plus the tests that only make sense on one system.
+#[cfg(target_os = "macos")]
+#[path = "tests/mac.rs"]
+mod os;
+#[cfg(windows)]
+#[path = "tests/win.rs"]
+mod os;
+
+use os::path;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("sauron-launchables-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-
-    fn write(&self, rel: &str, contents: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.0.join(rel);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, contents).unwrap();
-        path
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        // A process that just exited can still hold the folder as its working
-        // directory for a moment (the detached-child test); retry briefly.
-        for _ in 0..60 {
-            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        eprintln!("could not remove {}", self.0.display());
-    }
-}
-
 fn parse(name: &str, source: &str) -> ParseOutcome {
-    parse_script(&PathBuf::from(r"C:\scripts").join(name), source)
+    parse_script(&path("/scripts").join(name), source)
 }
 
 fn command(name: &str, source: &str) -> (ScriptCommand, Vec<String>) {
@@ -74,47 +50,10 @@ fn script_at(path: &Path) -> ScriptCommand {
     }
 }
 
-fn bat(dir: &TempDir, name: &str, body: &str) -> ScriptCommand {
-    let header = "@echo off\r\nREM @raycast.schemaVersion 1\r\nREM @raycast.title Test\r\nREM @raycast.mode fullOutput\r\n";
-    script_at(&dir.write(name, format!("{header}{}\r\n", body.replace('\n', "\r\n"))))
-}
-
-fn ps1(dir: &TempDir, name: &str, meta: &str, body: &str) -> ScriptCommand {
-    // UTF-8 BOM: Windows PowerShell 5.1 reads BOM-less files as ANSI.
-    let header = "\u{FEFF}# @raycast.schemaVersion 1\n# @raycast.title Test\n# @raycast.mode fullOutput\n";
-    script_at(&dir.write(name, format!("{header}{meta}\n{body}\n")))
-}
-
 fn run_to_end(command: &ScriptCommand, args: &[&str], options: RunOptions) -> RunResult {
     let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
     let handle = run(command, &args, options).unwrap();
     handle.wait_timeout(Duration::from_secs(60)).expect("script did not finish in time")
-}
-
-/// Names of processes whose parent is `pid` (Toolhelp snapshot).
-fn child_process_names(pid: u32) -> Vec<String> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
-    };
-    let mut names = Vec::new();
-    unsafe {
-        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return names };
-        let mut entry = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
-        if Process32FirstW(snapshot, &mut entry).is_ok() {
-            loop {
-                if entry.th32ParentProcessID == pid {
-                    let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
-                    names.push(String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase());
-                }
-                if Process32NextW(snapshot, &mut entry).is_err() {
-                    break;
-                }
-            }
-        }
-        let _ = CloseHandle(snapshot);
-    }
-    names
 }
 
 fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
@@ -166,17 +105,17 @@ fn parses_every_key() {
     assert_eq!(cmd.mode, OutputMode::Compact);
     assert_eq!(cmd.package_name.as_deref(), Some("Greetings"));
     assert_eq!(cmd.icon, Some(ScriptIcon::Emoji("👋".into())));
-    assert_eq!(cmd.icon_dark, Some(ScriptIcon::File(PathBuf::from(r"C:\scripts\icons\dark.png"))));
+    assert_eq!(cmd.icon_dark, Some(ScriptIcon::File(path("/scripts/icons/dark.png"))));
     assert_eq!(cmd.description.as_deref(), Some("Says hello."));
     assert_eq!(cmd.author.as_deref(), Some("Frodo"));
     assert_eq!(cmd.author_url.as_deref(), Some("https://example.com/frodo"));
     assert!(cmd.needs_confirmation);
     assert_eq!(cmd.refresh_time, None);
     assert_eq!(cmd.interpreter, Interpreter::PowerShell);
-    assert_eq!(cmd.path, PathBuf::from(r"C:\scripts\hello.ps1"));
+    assert_eq!(cmd.path, path("/scripts/hello.ps1"));
     assert!(cmd.id.starts_with("script:") && cmd.id.len() == 7 + 16, "{}", cmd.id);
-    let home = std::env::var("USERPROFILE").unwrap();
-    assert_eq!(cmd.current_dir, Some(PathBuf::from(format!("{home}\\Desktop"))));
+    let home = PathBuf::from(std::env::var(os::HOME).unwrap());
+    assert_eq!(cmd.current_dir, Some(home.join("Desktop")));
 
     assert_eq!(cmd.arguments.len(), 3);
     assert_eq!(cmd.arguments[0], ScriptArgument {
@@ -231,7 +170,7 @@ fn powershell_block_comment_and_sh_lua_markers() {
     let (cmd, _) = command("s.sh", sh);
     assert_eq!((cmd.title.as_str(), cmd.interpreter), ("Shell", Interpreter::Bash));
     let dashes = "-- @raycast.schemaVersion 1\n-- @raycast.title Dash\n-- @raycast.mode compact\n";
-    assert_eq!(keys_for_tests(dashes).len(), 3);
+    assert_eq!(keys_for_tests("d.applescript", dashes).len(), 3);
 }
 
 #[test]
@@ -241,7 +180,7 @@ fn sauron_prefix_overrides_raycast_and_first_occurrence_wins() {
     assert_eq!(cmd.title, "Sauron Title");
     assert_eq!(cmd.mode, OutputMode::Compact);
     assert_eq!(cmd.description.as_deref(), Some("case"));
-    let keys = keys_for_tests(src);
+    let keys = keys_for_tests("x.py", src);
     assert!(keys.contains(&(true, "title".into(), "Sauron Title".into())));
     assert!(keys.contains(&(false, "title".into(), "Raycast Title".into())));
 }
@@ -277,16 +216,71 @@ fn files_without_metadata_are_not_commands() {
 }
 
 #[test]
+fn applescript_block_comments() {
+    let src = "(*\n * @raycast.schemaVersion 1\n@raycast.title Block *)\n(* @raycast.mode silent *)\n-- @raycast.packageName Foo (*)\n";
+    let with_shebang = format!("#!/usr/bin/osascript\n{src}");
+    for (name, src) in [("a.applescript", src), ("a.SCPT", src), ("tool", &with_shebang), ("a.sh", &with_shebang)] {
+        let keys = keys_for_tests(name, src);
+        let get = |key: &str| keys.iter().find(|(_, k, _)| k == key).map(|(_, _, v)| v.as_str());
+        assert_eq!(get("schemaversion"), Some("1"), "{name}");
+        assert_eq!(get("title"), Some("Block"), "{name}");
+        assert_eq!(get("mode"), Some("silent"), "{name}");
+        assert_eq!(get("packagename"), Some("Foo (*)"), "{name}: only blocks end with `*)`");
+    }
+    // The closing mark of one language doesn't end the block of another.
+    let js = "/*\n * matches **(*)\n * @raycast.title Still In The Block\n */\n@raycast.mode silent\n";
+    assert_eq!(keys_for_tests("a.js", js), [(false, "title".to_owned(), "Still In The Block".to_owned())]);
+}
+
+#[test]
+fn other_languages_have_no_applescript_blocks() {
+    // In a shell, `(*)` is a pattern that matches everything and not the start of a comment.
+    let meta = "# @raycast.schemaVersion 1\n# @raycast.title After Code\n# @raycast.mode compact\n";
+    let src = format!("#!/bin/bash\ncase \"$1\" in\n  (*) ;;\nesac\n{meta}");
+    assert_eq!(command("case.sh", &src).0.title, "After Code");
+    for name in ["a.sh", "a.ps1", "a.py", "a.js", "a.bat"] {
+        assert_eq!(keys_for_tests(name, &format!("(*\n{meta}")).len(), 3, "{name}");
+        assert!(keys_for_tests(name, "(* @raycast.title Code *)\n").is_empty(), "{name}");
+    }
+}
+
+#[test]
+fn text_after_an_at_sign_can_be_anything() {
+    // Cutting these at the length of `raycast.` would end in the middle of a character.
+    for line in ["# @ééééé", "# @日本語日本語", "# @raycasté.x", "# @", "# @sauron", "# @👁👁👁"] {
+        assert_eq!(parse("a.sh", line), ParseOutcome::NotAScriptCommand, "{line}");
+    }
+}
+
+#[test]
+fn platform_values() {
+    for value in ["windows", "Windows", "[\"Windows\"]", "win32"] {
+        assert!(Platform::Windows.is_in(value) && !Platform::MacOs.is_in(value), "{value}");
+    }
+    for value in ["macOS", "macos", "darwin", "Mac OS", "[\"macOS\"]"] {
+        assert!(Platform::MacOs.is_in(value) && !Platform::Windows.is_in(value), "{value}");
+    }
+    for value in ["macOS, windows", "[\"macOS\", \"Windows\"]", "windows/mac"] {
+        assert!(Platform::MacOs.is_in(value) && Platform::Windows.is_in(value), "{value}");
+    }
+    for value in ["linux", "machine", "winter"] {
+        assert!(!Platform::MacOs.is_in(value) && !Platform::Windows.is_in(value), "{value}");
+    }
+}
+
+#[test]
 fn platform_filter() {
     let base = "# @raycast.schemaVersion 1\n# @raycast.title T\n# @raycast.mode compact\n";
-    for p in ["macOS", "macos", "darwin", "linux", "[\"macOS\"]"] {
-        assert!(matches!(parse("a.sh", &format!("{base}# @raycast.platform {p}\n")), ParseOutcome::Excluded(_)), "{p}");
-    }
-    for p in ["windows", "Windows", "macOS, windows", "[\"macOS\", \"Windows\"]", "win32"] {
-        assert!(matches!(parse("a.sh", &format!("{base}# @raycast.platform {p}\n")), ParseOutcome::Command { .. }), "{p}");
-    }
-    // Excluded takes precedence over missing keys: a macOS-only script never warns.
-    assert!(matches!(parse("a.sh", "# @raycast.platform macOS\n"), ParseOutcome::Excluded(_)));
+    let (ours, other, reason) =
+        if cfg!(windows) { ("Windows", "macOS", "platform `macOS` excludes Windows") } else { ("macOS", "windows", "platform `windows` excludes macOS") };
+    let with = |platform: &str| parse("a.sh", &format!("{base}# @raycast.platform {platform}\n"));
+    assert_eq!(with(other), ParseOutcome::Excluded(reason.to_owned()));
+    assert!(matches!(with("linux"), ParseOutcome::Excluded(_)));
+    assert!(matches!(with(ours), ParseOutcome::Command { .. }));
+    assert!(matches!(with("macOS, windows"), ParseOutcome::Command { .. }));
+    assert!(matches!(parse("a.sh", base), ParseOutcome::Command { .. }), "no platform means every platform");
+    // Excluded takes precedence over missing keys: a script for another system never warns.
+    assert!(matches!(parse("a.sh", &format!("# @raycast.platform {other}\n")), ParseOutcome::Excluded(_)));
 }
 
 #[test]
@@ -398,17 +392,21 @@ fn needs_confirmation_values() {
 
 #[test]
 fn icons() {
-    let dir = Path::new(r"C:\scripts\pkg");
-    assert_eq!(icon_for_tests("🚀", dir), Some(ScriptIcon::Emoji("🚀".into())));
-    assert_eq!(icon_for_tests("  💾  ", dir), Some(ScriptIcon::Emoji("💾".into())));
-    assert_eq!(icon_for_tests("https://x.y/i.png", dir), Some(ScriptIcon::Url("https://x.y/i.png".into())));
-    assert_eq!(icon_for_tests("images/icon.png", dir), Some(ScriptIcon::File(PathBuf::from(r"C:\scripts\pkg\images\icon.png"))));
-    assert_eq!(icon_for_tests("icon.png", dir), Some(ScriptIcon::File(PathBuf::from(r"C:\scripts\pkg\icon.png"))));
-    assert_eq!(icon_for_tests("../shared/i.ico", dir), Some(ScriptIcon::File(PathBuf::from(r"C:\scripts\shared\i.ico"))));
-    assert_eq!(icon_for_tests(r"D:\icons\a.jpg", dir), Some(ScriptIcon::File(PathBuf::from(r"D:\icons\a.jpg"))));
-    let home = std::env::var("USERPROFILE").unwrap();
-    assert_eq!(icon_for_tests("~/i.png", dir), Some(ScriptIcon::File(PathBuf::from(format!("{home}\\i.png")))));
-    assert_eq!(icon_for_tests("", dir), None);
+    let dir = path("/scripts/pkg");
+    let icon = |value: &str| icon_for_tests(value, &dir);
+    let file = |p: &str| Some(ScriptIcon::File(path(p)));
+    assert_eq!(icon("🚀"), Some(ScriptIcon::Emoji("🚀".into())));
+    assert_eq!(icon("  💾  "), Some(ScriptIcon::Emoji("💾".into())));
+    assert_eq!(icon("https://x.y/i.png"), Some(ScriptIcon::Url("https://x.y/i.png".into())));
+    assert_eq!(icon("images/icon.png"), file("/scripts/pkg/images/icon.png"));
+    assert_eq!(icon("icon.png"), file("/scripts/pkg/icon.png"));
+    // Windows resolves `..` in the text, macOS leaves it to the file system.
+    assert_eq!(icon("../shared/i.ico"), file(if cfg!(windows) { "/scripts/shared/i.ico" } else { "/scripts/pkg/../shared/i.ico" }));
+    let absolute = if cfg!(windows) { r"D:\icons\a.jpg" } else { "/icons/a.jpg" };
+    assert_eq!(icon(absolute), Some(ScriptIcon::File(PathBuf::from(absolute))));
+    let home = PathBuf::from(std::env::var(os::HOME).unwrap());
+    assert_eq!(icon("~/i.png"), Some(ScriptIcon::File(home.join("i.png"))));
+    assert_eq!(icon(""), None);
 }
 
 #[test]
@@ -416,24 +414,16 @@ fn current_directory_expansion() {
     let with = |v: &str| {
         command("a.ps1", &format!("# @raycast.schemaVersion 1\n# @raycast.title T\n# @raycast.mode compact\n# @raycast.currentDirectoryPath {v}\n")).0
     };
-    assert_eq!(with(r"D:\work").current_dir, Some(PathBuf::from(r"D:\work")));
-    assert_eq!(with("sub/dir").current_dir, Some(PathBuf::from(r"C:\scripts\sub\dir")));
-    assert_eq!(with("..").current_dir, Some(PathBuf::from(r"C:\")));
-    let temp = std::env::var("TEMP").unwrap();
-    assert_eq!(with("%TEMP%/x").current_dir, Some(PathBuf::from(format!("{temp}\\x"))));
-    assert_eq!(with("$TEMP").current_dir, Some(PathBuf::from(temp)));
+    let absolute = if cfg!(windows) { r"D:\work" } else { "/work" };
+    assert_eq!(with(absolute).current_dir, Some(PathBuf::from(absolute)));
+    assert_eq!(with("sub/dir").current_dir, Some(path("/scripts/sub/dir")));
+    assert_eq!(with("..").current_dir, Some(path(if cfg!(windows) { "/" } else { "/scripts/.." })));
+    let temp = PathBuf::from(std::env::var(os::TEMP).unwrap());
+    assert_eq!(with(&format!("%{}%/x", os::TEMP)).current_dir, Some(temp.join("x")));
+    assert_eq!(with(&format!("${}", os::TEMP)).current_dir, Some(temp));
     // Missing directory falls back to the script's folder at run time.
-    let cmd = with(r"C:\definitely\not\here");
-    assert_eq!(cmd.working_dir(), PathBuf::from(r"C:\scripts"));
-}
-
-#[test]
-fn ids_are_stable_and_case_insensitive() {
-    let a = script_id(Path::new(r"C:\Scripts\Hello.ps1"));
-    assert_eq!(a, script_id(Path::new(r"c:\scripts\hello.ps1")));
-    assert_eq!(a, script_id(Path::new("C:/Scripts/Hello.ps1")));
-    assert_ne!(a, script_id(Path::new(r"C:\Scripts\Hello2.ps1")));
-    assert_eq!(a, "script:5b3776a9b9f14c5a", "id derivation must never change");
+    let cmd = with(path("/definitely/not/here").to_str().unwrap());
+    assert_eq!(cmd.working_dir(), path("/scripts"));
 }
 
 #[test]
@@ -451,31 +441,32 @@ fn output_mode_strings() {
 
 #[test]
 fn discovers_scripts_one_level_deep() {
+    let other_system = if cfg!(windows) { "macOS" } else { "Windows" };
     let dir = TempDir::new("discover");
-    dir.write("zeta.ps1", "# @raycast.schemaVersion 1\n# @raycast.title Zeta\n# @raycast.mode compact\n");
-    dir.write("pkg/alpha.bat", "@echo off\r\nREM @raycast.schemaVersion 1\r\nREM @raycast.title alpha\r\nREM @raycast.mode silent\r\n");
+    dir.write(&format!("zeta.{}", os::EXT), "# @raycast.schemaVersion 1\n# @raycast.title Zeta\n# @raycast.mode compact\n");
+    dir.write(os::ALPHA.0, os::ALPHA.1);
     dir.write("pkg/deep/gamma.py", "# @raycast.schemaVersion 1\n# @raycast.title Gamma\n# @raycast.mode compact\n");
     dir.write("notes.txt", "# @raycast.title Not A Script\n# @raycast.mode compact\n");
-    dir.write("edit-me.template.ps1", "# @raycast.title Template\n# @raycast.mode compact\n");
-    dir.write("broken.ps1", "# @raycast.schemaVersion 1\n# @raycast.mode compact\n");
+    dir.write(&format!("edit-me.template.{}", os::EXT), "# @raycast.title Template\n# @raycast.mode compact\n");
+    dir.write(&format!("broken.{}", os::EXT), "# @raycast.schemaVersion 1\n# @raycast.mode compact\n");
     dir.write("helper.sh", "#!/bin/bash\necho helper\n");
-    dir.write("mac.sh", "# @raycast.title Mac\n# @raycast.mode compact\n# @raycast.platform macOS\n");
-    dir.write(".hidden.ps1", "# @raycast.title Hidden\n# @raycast.mode compact\n");
+    dir.write("other.sh", format!("# @raycast.title Other\n# @raycast.mode compact\n# @raycast.platform {other_system}\n"));
+    dir.write(&format!(".hidden.{}", os::EXT), "# @raycast.title Hidden\n# @raycast.mode compact\n");
     dir.write("node_modules/dep.js", "// @raycast.title Dep\n// @raycast.mode compact\n");
     // UTF-16LE with BOM, as Windows PowerShell ISE saves files.
     let utf16: Vec<u8> = [0xFF, 0xFE]
         .into_iter()
         .chain("# @raycast.schemaVersion 1\n# @raycast.title Beta\n# @raycast.mode compact\n".encode_utf16().flat_map(u16::to_le_bytes))
         .collect();
-    dir.write("beta.ps1", utf16);
+    dir.write(&format!("beta.{}", os::EXT), utf16);
 
-    let found = discover(&[dir.path().to_path_buf(), PathBuf::from(r"C:\definitely\missing\folder")]);
+    let found = discover(&[dir.path().to_path_buf(), path("/definitely/missing/folder")]);
     let titles: Vec<&str> = found.commands.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(titles, ["alpha", "Beta", "Zeta"], "{titles:?}");
     assert!(found.commands.iter().all(|c| c.path.is_absolute()));
 
     let warn = |needle: &str| found.warnings.iter().any(|(p, w)| p.to_string_lossy().contains(needle) && w.contains("skipped: missing required key `title`"));
-    assert!(warn("broken.ps1"), "{:?}", found.warnings);
+    assert!(warn("broken."), "{:?}", found.warnings);
     assert!(found.warnings.iter().any(|(p, w)| p.ends_with("folder") && w.contains("cannot read folder")), "{:?}", found.warnings);
     assert_eq!(found.warnings.len(), 2, "{:?}", found.warnings);
 
@@ -509,9 +500,9 @@ fn marshals_arguments() {
 }
 
 #[test]
-fn runs_a_batch_file_with_arguments() {
-    let dir = TempDir::new("bat");
-    let cmd = bat(&dir, "echo.bat", "echo first %1 %2\necho.\necho    \necho last line\n>&2 echo err line\ncd\nexit /b 3");
+fn runs_a_script_with_arguments() {
+    let dir = TempDir::new("args");
+    let cmd = os::shell(&dir, "echo", os::ECHO);
     let handle = run(&cmd, &["hello".into(), "wor ld".into()], RunOptions::new()).unwrap();
     assert!(handle.pid() > 0);
     let result = handle.wait_timeout(Duration::from_secs(30)).expect("finished");
@@ -519,7 +510,7 @@ fn runs_a_batch_file_with_arguments() {
     assert_eq!(handle.try_result().as_ref(), Some(&result));
     assert_eq!(result.exit_code, Some(3), "{result:?}");
     assert!(!result.success() && !result.timed_out && !result.cancelled);
-    assert_eq!(result.first_line().as_deref(), Some("first hello \"wor ld\""));
+    assert_eq!(result.first_line().as_deref(), Some(os::ECHO_FIRST_LINE));
     assert_eq!(result.last_line().as_deref(), Some(dir.path().to_str().unwrap()), "working dir is the script's folder");
     assert!(result.stdout.contains("last line"));
     assert_eq!(result.stderr.trim(), "err line");
@@ -529,11 +520,9 @@ fn runs_a_batch_file_with_arguments() {
 }
 
 #[test]
-fn runs_powershell_with_arguments_env_and_unicode() {
-    let dir = TempDir::new("ps1");
-    let meta = "# @raycast.argument1 { \"type\": \"text\", \"percentEncoded\": true }\n# @raycast.argument2 { \"type\": \"text\", \"optional\": true }";
-    let body = "param($a, $b)\nWrite-Output \"\u{1b}[32mfirst\u{1b}[0m $a|$b\"\nWrite-Output ''\nWrite-Output \"env=$env:SAURON_TEST_VAR id=$env:SAURON_SCRIPT_ID\"\nWrite-Output 'héllo'\n[Console]::Error.WriteLine('oops')\nexit 0";
-    let cmd = ps1(&dir, "args.ps1", meta, body);
+fn passes_arguments_env_and_unicode() {
+    let dir = TempDir::new("unicode");
+    let cmd = os::unicode(&dir);
     let options = RunOptions::new().env("SAURON_TEST_VAR", "forty two");
     let result = run_to_end(&cmd, &["a b&c", "wor ld"], options);
     assert_eq!(result.exit_code, Some(0), "{result:?}");
@@ -549,9 +538,19 @@ fn runs_powershell_with_arguments_env_and_unicode() {
 #[test]
 fn missing_required_argument_is_an_error_before_spawning() {
     let dir = TempDir::new("reqarg");
-    let cmd = ps1(&dir, "req.ps1", "# @raycast.argument1 { \"type\": \"text\" }", "exit 0");
+    let cmd = os::needs_argument(&dir);
     match run(&cmd, &[], RunOptions::new()) {
         Err(RunError::MissingArgument(0)) => {}
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn arguments_no_program_can_receive_are_an_error() {
+    let dir = TempDir::new("nul");
+    let cmd = os::shell(&dir, "nul", "echo never");
+    match run(&cmd, &["a\0b".into()], RunOptions::new()) {
+        Err(RunError::Spawn { source, .. }) => assert_eq!(source.kind(), std::io::ErrorKind::InvalidInput),
         other => panic!("{other:?}"),
     }
 }
@@ -560,8 +559,7 @@ fn missing_required_argument_is_an_error_before_spawning() {
 fn uses_current_directory_path_when_it_exists() {
     let dir = TempDir::new("cwd");
     std::fs::create_dir_all(dir.path().join("work")).unwrap();
-    let cmd = bat(&dir, "cwd.bat", "cd");
-    let mut cmd = cmd;
+    let mut cmd = os::shell(&dir, "cwd", os::PRINT_FOLDER);
     cmd.current_dir = Some(dir.path().join("work"));
     let result = run_to_end(&cmd, &[], RunOptions::new());
     assert_eq!(result.last_line().as_deref(), Some(dir.path().join("work").to_str().unwrap()));
@@ -570,11 +568,10 @@ fn uses_current_directory_path_when_it_exists() {
 #[test]
 fn timeout_kills_the_whole_tree() {
     let dir = TempDir::new("timeout");
-    // ping is a grandchild of our cmd.exe; it would run for ~30 s on its own.
-    let cmd = bat(&dir, "slow.bat", "echo started\nping -n 31 127.0.0.1 >nul\necho never");
+    let cmd = os::shell(&dir, "slow", os::SLOW);
     let handle = run(&cmd, &[], RunOptions::new().timeout(Duration::from_millis(700))).unwrap();
     let pid = handle.pid();
-    assert!(wait_until(Duration::from_secs(5), || !child_process_names(pid).is_empty()), "ping never started");
+    assert!(wait_until(Duration::from_secs(5), || !os::children(pid).is_empty()), "the grandchild never started");
     assert!(handle.is_running());
     let result = handle.wait_timeout(Duration::from_secs(20)).expect("finished");
     assert!(result.timed_out && !result.cancelled, "{result:?}");
@@ -583,16 +580,16 @@ fn timeout_kills_the_whole_tree() {
     assert!(!result.stdout.contains("never"));
     assert!(result.duration < Duration::from_secs(10), "{:?}", result.duration);
     assert_eq!(result.error_line().as_deref(), Some("timed out"));
-    assert!(wait_until(Duration::from_secs(5), || child_process_names(pid).is_empty()), "grandchild survived the job kill");
+    assert!(wait_until(Duration::from_secs(5), || os::children(pid).is_empty()), "grandchild survived the kill");
 }
 
 #[test]
 fn cancel_kills_the_whole_tree() {
     let dir = TempDir::new("cancel");
-    let cmd = bat(&dir, "slow.bat", "echo started\nping -n 31 127.0.0.1 >nul\necho never");
+    let cmd = os::shell(&dir, "slow", os::SLOW);
     let handle = run(&cmd, &[], RunOptions::new().timeout(Duration::ZERO)).unwrap();
     let pid = handle.pid();
-    assert!(wait_until(Duration::from_secs(5), || !child_process_names(pid).is_empty()), "ping never started");
+    assert!(wait_until(Duration::from_secs(5), || !os::children(pid).is_empty()), "the grandchild never started");
     assert_eq!(handle.try_result(), None);
     assert_eq!(handle.wait_timeout(Duration::from_millis(50)), None);
     handle.cancel();
@@ -602,7 +599,7 @@ fn cancel_kills_the_whole_tree() {
     assert_eq!(result.exit_code, None);
     assert_eq!(result.first_line().as_deref(), Some("started"));
     assert!(result.duration < Duration::from_secs(10));
-    assert!(wait_until(Duration::from_secs(5), || child_process_names(pid).is_empty()), "grandchild survived the job kill");
+    assert!(wait_until(Duration::from_secs(5), || os::children(pid).is_empty()), "grandchild survived the kill");
     handle.cancel(); // after completion: no-op
     assert!(!handle.is_running());
 }
@@ -610,10 +607,10 @@ fn cancel_kills_the_whole_tree() {
 #[test]
 fn output_is_capped_at_one_megabyte() {
     let dir = TempDir::new("cap");
-    let cmd = ps1(&dir, "big.ps1", "", "$line = 'x' * 65536\nfor ($i = 0; $i -lt 40; $i++) { Write-Output $line }\n[Console]::Error.Write('e' * 2000000)\nWrite-Output 'tail'");
+    let cmd = os::big_output(&dir);
     let result = run_to_end(&cmd, &[], RunOptions::new());
     assert_eq!(result.exit_code, Some(0), "{}", result.stderr.len());
-    assert!(result.stdout_truncated && result.stderr_truncated, "{result:?}");
+    assert!(result.stdout_truncated && result.stderr_truncated, "{} {}", result.stdout.len(), result.stderr.len());
     assert!(result.stdout.len() <= OUTPUT_LIMIT, "{}", result.stdout.len());
     assert!(result.stderr.len() <= OUTPUT_LIMIT);
     assert!(result.stdout.len() >= OUTPUT_LIMIT - 4, "{}", result.stdout.len());
@@ -623,7 +620,7 @@ fn output_is_capped_at_one_megabyte() {
 #[test]
 fn notify_callback_fires_once() {
     let dir = TempDir::new("notify");
-    let cmd = bat(&dir, "n.bat", "echo done");
+    let cmd = os::shell(&dir, "n", "echo done");
     let count = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&count);
     let options = RunOptions::new().notify(Arc::new(move || {
@@ -639,20 +636,22 @@ fn notify_callback_fires_once() {
 #[test]
 fn detached_grandchild_does_not_hang_the_result_and_survives_normal_exit() {
     let dir = TempDir::new("detached");
-    // `start /b` leaves a ping (holding our stdout pipe) running after cmd.exe exits,
+    // Leaves a process (holding our stdout pipe) running after the interpreter exits,
     // like a script that opens an app on purpose. It must neither delay the result
-    // nor be killed along with the job.
-    let cmd = bat(&dir, "detach.bat", "start /b ping -n 6 127.0.0.1 >nul\necho parent done");
+    // nor be killed along with the script.
+    let cmd = os::shell(&dir, "detach", os::DETACH);
     let started = Instant::now();
     let handle = run(&cmd, &[], RunOptions::new()).unwrap();
     let pid = handle.pid();
     let result = handle.wait_timeout(Duration::from_secs(30)).expect("finished");
     assert!(result.success(), "{result:?}");
     assert_eq!(result.last_line().as_deref(), Some("parent done"));
-    assert!(started.elapsed() < Duration::from_secs(4), "waited for the detached child: {:?}", started.elapsed());
-    assert!(child_process_names(pid).iter().any(|n| n == "ping.exe"), "detached child was killed on normal exit");
-    // Leave the machine clean: ping ends by itself after ~5 s.
-    assert!(wait_until(Duration::from_secs(15), || child_process_names(pid).is_empty()));
+    // It holds both pipes, but they are waited for together. Counted from the interpreter's end.
+    let waited = started.elapsed().saturating_sub(result.duration);
+    assert!(waited < Duration::from_millis(2500), "waited for the detached child: {waited:?}");
+    assert!(os::children(pid).iter().any(|n| n == os::DETACHED), "detached child was killed on normal exit");
+    // Leave the machine clean: it ends by itself after ~5 s.
+    assert!(wait_until(Duration::from_secs(15), || os::children(pid).is_empty()));
 }
 
 #[test]
@@ -682,13 +681,13 @@ fn run_result_line_helpers() {
 #[test]
 fn inline_refresher_runs_and_reruns() {
     let dir = TempDir::new("refresher");
-    let mut tick = bat(&dir, "tick.bat", "echo tick %RANDOM%%TIME%\necho second line");
+    let mut tick = os::shell(&dir, "tick", os::TICK);
     tick.mode = OutputMode::Inline;
     tick.refresh_time = Some(Duration::from_millis(300));
-    let mut failing = bat(&dir, "fail.bat", ">&2 echo boom\nexit /b 9");
+    let mut failing = os::shell(&dir, "fail", os::FAIL);
     failing.mode = OutputMode::Inline;
     failing.refresh_time = Some(Duration::from_millis(300));
-    let not_inline = bat(&dir, "plain.bat", "echo nope");
+    let not_inline = os::shell(&dir, "plain", "echo nope");
 
     let notified = Arc::new(AtomicUsize::new(0));
     let n = Arc::clone(&notified);
@@ -750,7 +749,7 @@ fn inline_refresher_runs_and_reruns() {
 #[test]
 fn inline_refresher_reports_start_failures() {
     let dir = TempDir::new("refresher-fail");
-    let mut cmd = ps1(&dir, "needs-arg.ps1", "# @raycast.argument1 { \"type\": \"text\" }", "exit 0");
+    let mut cmd = os::needs_argument(&dir);
     cmd.mode = OutputMode::Inline;
     cmd.refresh_time = Some(Duration::from_secs(10));
     let refresher = InlineRefresher::new(RefresherOptions { min_interval: Duration::from_millis(100), ..Default::default() });

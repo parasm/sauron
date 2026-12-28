@@ -3,11 +3,11 @@
 //! Bring-your-own-key AI for Sauron: **Quick AI** answers in the search bar, **AI Chat**, and
 //! **AI Commands** (saved prompts run on the selected text).
 //!
-//! * Local-only: requests go straight from this PC to the provider the user configured
+//! * Local-only: requests go straight from this computer to the provider the user configured
 //!   (Anthropic, OpenAI, OpenRouter, a local Ollama, or any OpenAI-compatible server).
 //!   There is no Sauron server in between.
-//! * Keys live in Windows Credential Manager ([`secrets`]), never in config files or logs.
-//!   Logs contain only provider ids, models, HTTP statuses, timings and token counts.
+//! * Keys live in Windows Credential Manager or the macOS Keychain ([`secrets`]), never in config
+//!   files or logs. Logs contain only provider ids, models, HTTP statuses, timings and token counts.
 //! * UI-agnostic and non-blocking: [`AiClient::stream`] returns immediately and a worker
 //!   thread feeds an [`AiStream`] that the UI polls with [`AiStream::try_recv`].
 //!
@@ -29,6 +29,20 @@
 //! ```
 
 #![warn(missing_docs)]
+
+/// The platform's name as a literal, for building constant texts with `concat!`.
+#[cfg(target_os = "macos")]
+macro_rules! platform_name {
+    () => {
+        "macOS"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! platform_name {
+    () => {
+        "Windows"
+    };
+}
 
 mod anthropic;
 mod chats;

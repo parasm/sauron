@@ -1,4 +1,5 @@
-//! AI Chat persistence: one JSON file per chat in `<dir>/chats/<id>.json`, written atomically.
+//! AI Chat persistence: one JSON file per chat in `<dir>/chats/<id>.json`, written atomically and
+//! readable only by the user.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -6,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::fsutil::{new_id, now_ms, valid_id, write_json};
+use crate::fsutil::{create_private_dir, new_id, now_ms, valid_id, write_json};
 use crate::types::{ChatRequest, Message, Role};
 
 /// Title of a chat that hasn't been titled yet.
@@ -121,11 +122,12 @@ pub struct ChatStore {
 }
 
 impl ChatStore {
-    /// Opens (creating if needed) the store under `dir` (typically `%APPDATA%\Sauron`);
-    /// chats live in `dir\chats`.
+    /// Opens (creating if needed) the store under `dir`, the app's data directory (typically
+    /// `%APPDATA%\Sauron`, or `~/Library/Application Support/Sauron` on macOS); chats live in its
+    /// `chats` subdirectory.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref().join("chats");
-        std::fs::create_dir_all(&dir).map_err(|e| Error::Store(format!("Couldn't create {}: {e}", dir.display())))?;
+        create_private_dir(&dir)?;
         Ok(Self { dir, lock: Arc::new(Mutex::new(())) })
     }
 
@@ -332,6 +334,10 @@ mod tests {
         mk("mid", 2_000, false);
         std::fs::write(store.dir().join("garbage.json"), b"{not json").unwrap();
         std::fs::write(store.dir().join("notes.txt"), b"ignored").unwrap();
+        // What macOS leaves next to a file on some external and network drives.
+        let chat_file = |id: &str| store.dir().join(format!("{id}.json"));
+        let id = store.list().unwrap()[0].id.clone();
+        std::fs::copy(chat_file(&id), chat_file(&format!("._{id}"))).unwrap();
         let titles: Vec<String> = store.list().unwrap().into_iter().map(|c| c.title).collect();
         assert_eq!(titles, ["pinned-old", "new", "mid", "old"]);
     }

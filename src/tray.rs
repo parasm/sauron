@@ -1,4 +1,4 @@
-//! System-tray icon and menu.
+//! System-tray (menu bar on macOS) icon and menu.
 
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
@@ -7,6 +7,7 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use crate::app::Signal;
+use crate::platform::wording::per_os;
 
 pub struct Tray {
     _icon: TrayIcon,
@@ -27,7 +28,7 @@ pub fn create(tx: Sender<Signal>, ctx: egui::Context, launch_at_login: bool, sho
     let summon = MenuItem::with_id("summon", "Summon the Eye", true, None);
     let settings = MenuItem::with_id("settings", "Settings…", true, None);
     let autostart = CheckMenuItem::with_id("autostart", "Launch at login", true, launch_at_login, None);
-    let taskbar = CheckMenuItem::with_id("taskbar", "Show in taskbar", true, show_in_taskbar, None);
+    let taskbar = CheckMenuItem::with_id("taskbar", per_os!(win: "Show in taskbar", mac: "Show in Dock"), true, show_in_taskbar, None);
     let config = MenuItem::with_id("config", "Open config file", true, None);
     let reload = MenuItem::with_id("reload", "Reload config", true, None);
     let folder = MenuItem::with_id("folder", "Open data folder", true, None);
@@ -59,18 +60,24 @@ pub fn create(tx: Sender<Signal>, ctx: egui::Context, launch_at_login: bool, sho
         })));
     }
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+        // Menu bar icons open their menu on any click; the Eye is its first item.
+        if cfg!(target_os = "macos") {
+            return;
+        }
         if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
             let _ = tx.send(Signal::Summon);
             ctx.request_repaint();
         }
     }));
 
-    let icon = Icon::from_rgba(eye_icon_rgba(32), 32, 32).ok()?;
-    match TrayIconBuilder::new()
+    let builder = per_os!(
+        win: TrayIconBuilder::new().with_icon(Icon::from_rgba(eye_icon_rgba(32), 32, 32).ok()?),
+        mac: TrayIconBuilder::new().with_icon_templated(Icon::from_rgba(menu_bar_icon_rgba(44), 44, 44).ok()?),
+    );
+    match builder
         .with_menu(Box::new(menu))
         .with_tooltip("Sauron: the Eye is watching")
-        .with_icon(icon)
-        .with_menu_on_left_click(false)
+        .with_menu_on_left_click(cfg!(target_os = "macos"))
         .build()
     {
         Ok(icon) => Some(Tray { _icon: icon, autostart, taskbar }),
@@ -128,6 +135,111 @@ pub fn eye_icon_rgba(size: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// The Eye as a menu bar template image: only its alpha counts, macOS picks the colour to
+/// suit the menu bar. An outlined lid, a solid iris and a slit for the pupil.
+#[cfg(target_os = "macos")]
+fn menu_bar_icon_rgba(size: u32) -> Vec<u8> {
+    const SS: u32 = 4; // supersampling
+    let half = size as f32 / 2.0;
+    let (a, b) = (half * 0.92, half * 0.62);
+    let stroke = size as f32 * 0.075;
+    let inked = |px: f32, py: f32| {
+        // Distance to the lid, measured vertically and corrected for its slope.
+        let lid = b * (1.0 - (px / a).powi(2));
+        let slope = 2.0 * b * px / (a * a);
+        let inside = (lid - py.abs()) / (1.0 + slope * slope).sqrt();
+        if px.abs() > a || inside < 0.0 {
+            return false;
+        }
+        let r = (px * px + py * py).sqrt();
+        let iris = b * 0.66;
+        let slit = iris * 0.26 * (1.0 - (py / (iris * 0.92)).powi(2)).max(0.0);
+        inside < stroke || (r < iris && px.abs() > slit)
+    };
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size, i as u32 / size);
+        let hits = (0..SS * SS)
+            .filter(|s| {
+                let at = |p: u32, s: u32| p as f32 + (s as f32 + 0.5) / SS as f32 - half;
+                inked(at(x, s % SS), at(y, s / SS))
+            })
+            .count();
+        pixel[3] = (hits as f32 / (SS * SS) as f32 * 255.0).round() as u8;
+    }
+    out
+}
+
+/// The macOS app icon: the Eye on a dark rounded square, on Apple's icon grid.
+#[cfg(target_os = "macos")]
+fn app_icon_rgba(size: u32) -> Vec<u8> {
+    const SS: u32 = 4;
+    let s = size as f32;
+    // The grid for a 1024 px icon: an 824 px square with 185 px corners.
+    let (margin, radius) = (s * 100.0 / 1024.0, s * 185.0 / 1024.0);
+    let half = s / 2.0;
+    let extent = half - margin;
+    let eye_size = ((s * 0.66).round() as u32).max(1);
+    let eye = eye_icon_rgba(eye_size);
+    let eye_at = (size as i64 - i64::from(eye_size)) / 2;
+    let mut out = vec![0u8; (size * size * 4) as usize];
+    for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size, i as u32 / size);
+        let hits = (0..SS * SS)
+            .filter(|k| {
+                let at = |p: u32, k: u32| (p as f32 + (k as f32 + 0.5) / SS as f32 - half).abs();
+                let (px, py) = (at(x, k % SS), at(y, k / SS));
+                let (dx, dy) = ((px - (extent - radius)).max(0.0), (py - (extent - radius)).max(0.0));
+                px <= extent && py <= extent && (dx * dx + dy * dy).sqrt() <= radius
+            })
+            .count();
+        if hits == 0 {
+            continue;
+        }
+        // A dark tower sky, with the Eye's cold glow behind it.
+        let t = y as f32 / s;
+        let (gx, gy) = ((x as f32 - half) / (half * 0.95), (y as f32 - half) / (half * 0.6));
+        let glow = (1.0 - (gx * gx + gy * gy).sqrt()).max(0.0).powi(2);
+        let mut c = [
+            26.0 - 16.0 * t + 40.0 * glow,
+            35.0 - 21.0 * t + 62.0 * glow,
+            46.0 - 27.0 * t + 80.0 * glow,
+        ];
+        let (ex, ey) = (i64::from(x) - eye_at, i64::from(y) - eye_at);
+        if (0..i64::from(eye_size)).contains(&ex) && (0..i64::from(eye_size)).contains(&ey) {
+            let e = &eye[((ey as u32 * eye_size + ex as u32) * 4) as usize..][..4];
+            let alpha = f32::from(e[3]) / 255.0;
+            for (c, e) in c.iter_mut().zip(e) {
+                *c += (f32::from(*e) - *c) * alpha;
+            }
+        }
+        for (out, c) in pixel.iter_mut().zip(c) {
+            *out = c.clamp(0.0, 255.0) as u8;
+        }
+        pixel[3] = (hits as f32 / (SS * SS) as f32 * 255.0).round() as u8;
+    }
+    out
+}
+
+/// The macOS counterpart of [`write_ico`]: a folder of PNGs for `iconutil`, which makes the
+/// bundle's icon from it (see scripts/package.sh).
+#[cfg(target_os = "macos")]
+pub fn write_iconset(dir: &std::path::Path) -> std::io::Result<()> {
+    use image::ImageEncoder;
+    std::fs::create_dir_all(dir)?;
+    for points in [16u32, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let px = points * scale;
+            let suffix = if scale == 2 { "@2x" } else { "" };
+            let file = std::fs::File::create(dir.join(format!("icon_{points}x{points}{suffix}.png")))?;
+            image::codecs::png::PngEncoder::new(std::io::BufWriter::new(file))
+                .write_image(&app_icon_rgba(px), px, px, image::ExtendedColorType::Rgba8)
+                .map_err(std::io::Error::other)?;
+        }
+    }
+    Ok(())
 }
 
 /// The multi-size Windows icon (.ico) of the Eye that build.rs embeds into the exe:
@@ -220,6 +332,26 @@ mod tests {
         // The 256 px entry is a PNG, the others are bitmaps with a 40-byte header.
         assert_eq!(&ico[ico.len() - u32::from_le_bytes(ico[6 + 16 * 6 + 8..6 + 16 * 6 + 12].try_into().unwrap()) as usize..][..4], b"\x89PNG");
         assert_eq!(ico[6 + 16 * count], 40);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn mac_icons_are_symmetric_and_open_at_the_corners() {
+        for (px, size) in [(menu_bar_icon_rgba(44), 44usize), (app_icon_rgba(128), 128)] {
+            assert_eq!(px.len(), size * size * 4);
+            let alpha = |x: usize, y: usize| px[(y * size + x) * 4 + 3];
+            assert_eq!(alpha(0, 0), 0);
+            assert_eq!(alpha(size - 1, size - 1), 0);
+            for y in 0..size {
+                for x in 0..size {
+                    assert_eq!(alpha(x, y), alpha(size - 1 - x, y), "{x},{y} of {size}");
+                }
+            }
+        }
+        let bar = menu_bar_icon_rgba(44);
+        let alpha = |x: usize, y: usize| bar[(y * 44 + x) * 4 + 3];
+        assert_eq!(alpha(22, 22), 0, "the pupil is see-through");
+        assert_eq!(alpha(28, 22), 255, "the iris is solid");
     }
 
     #[test]

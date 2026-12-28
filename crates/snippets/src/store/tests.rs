@@ -199,6 +199,15 @@ fn names(hits: &[SearchHit]) -> Vec<&str> {
     hits.iter().map(|h| h.snippet.name.as_str()).collect()
 }
 
+/// Lets the clock move on, for tests about what came last. macOS only counts microseconds, and a
+/// snippet takes less than that to create.
+fn tick() {
+    let before = Utc::now();
+    while Utc::now() <= before {
+        std::hint::spin_loop();
+    }
+}
+
 #[test]
 fn search_empty_query_orders_by_usage_then_recency() {
     let s = store();
@@ -208,6 +217,7 @@ fn search_empty_query_orders_by_usage_then_recency() {
     s.record_use(b.id);
     s.record_use(b.id);
     s.record_use(c.id);
+    tick();
     let hits = s.search("", 10);
     assert_eq!(names(&hits), ["B", "C", "A"]);
     assert!(hits.iter().all(|h| h.score == 0));
@@ -241,6 +251,7 @@ fn search_matches_name_keyword_tags_and_text() {
 fn search_ranks_exact_keyword_first_and_prefers_names() {
     let s = store();
     s.create(SnippetDraft::new("Mentions sig in text", "the sig is here")).unwrap();
+    tick();
     s.create(SnippetDraft::new("Signature", "Best")).unwrap();
     let kw = s.create(SnippetDraft::new("Zzz", "zzz").keyword("sig")).unwrap();
     let hits = s.search("sig", 10);
@@ -253,6 +264,7 @@ fn search_ranks_exact_keyword_first_and_prefers_names() {
 fn search_usage_breaks_ties() {
     let s = store();
     let a = s.create(SnippetDraft::new("Note one", "x")).unwrap();
+    tick();
     let b = s.create(SnippetDraft::new("Note two", "y")).unwrap();
     // Equal score and usage: the most recently updated snippet comes first.
     assert_eq!(names(&s.search("note", 10)), ["Note two", "Note one"]);

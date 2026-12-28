@@ -11,6 +11,7 @@ use sauron_gaming::mouse::MouseProfile;
 use sauron_gaming::processes::{self, ExecuteOptions, KillOptions, KillPlan, KillReport, ProcessInfo};
 
 use crate::config::GamingConfig;
+use crate::platform::wording::{self, per_os};
 
 /// The pointer settings before the first profile change this session.
 static SAVED_MOUSE: Mutex<Option<MouseProfile>> = Mutex::new(None);
@@ -31,10 +32,13 @@ pub fn warmth_to_kelvin(warmth: u8) -> u32 {
 
 /// Windows' default gamma range refuses ramps below 50 % on any channel, so night mode
 /// can't dim below this by gamma alone (hardware brightness takes over from there).
-pub const MIN_NIGHT_BRIGHTNESS: u8 = 50;
+/// macOS has no such floor; 20 % keeps the screen readable enough to turn it off again.
+pub const MIN_NIGHT_BRIGHTNESS: u8 = per_os!(win: 50, mac: 20);
+/// Whether ramps may go below the range every Windows driver accepts.
+const ALLOW_DARK: bool = per_os!(win: false, mac: true);
 
 pub fn tint_for(brightness: u8, warmth: u8) -> Tint {
-    Tint { brightness: f32::from(brightness.clamp(MIN_NIGHT_BRIGHTNESS, 100)) / 100.0, temperature_k: warmth_to_kelvin(warmth) }.clamped(false)
+    Tint { brightness: f32::from(brightness.clamp(MIN_NIGHT_BRIGHTNESS, 100)) / 100.0, temperature_k: warmth_to_kelvin(warmth) }.clamped(ALLOW_DARK)
 }
 
 /// Applies or removes the night tint on every display (gamma ramps; a few ms). `Ok(true)`
@@ -110,6 +114,9 @@ pub fn set_brightness_all(percent: u8) -> (String, bool) {
 
 // ── mouse ────────────────────────────────────────────────────────────────
 
+/// What the platform calls pointer acceleration.
+const ACCELERATION: &str = per_os!(win: "precision", mac: "acceleration");
+
 /// Applies a pointer profile for this session (not persisted to the user's profile); the
 /// settings in force before the first change are kept for [`mouse_restore`].
 pub fn mouse_apply_profile(speed: u8, acceleration: bool) -> Result<String, String> {
@@ -120,7 +127,7 @@ pub fn mouse_apply_profile(speed: u8, acceleration: bool) -> Result<String, Stri
         *s = Some(current);
     }
     MouseProfile { speed, acceleration }.apply(false).map_err(|e| e.to_string())?;
-    Ok(format!("Mouse: speed {speed}, precision {}", if acceleration { "on" } else { "off" }))
+    Ok(format!("Mouse: speed {speed}, {ACCELERATION} {}", if acceleration { "on" } else { "off" }))
 }
 
 pub fn mouse_restore() -> Result<String, String> {
@@ -128,7 +135,7 @@ pub fn mouse_restore() -> Result<String, String> {
     match saved {
         Some(p) => {
             p.apply(false).map_err(|e| e.to_string())?;
-            Ok(format!("Mouse restored: speed {}, precision {}", p.speed, if p.acceleration { "on" } else { "off" }))
+            Ok(format!("Mouse restored: speed {}, {ACCELERATION} {}", p.speed, if p.acceleration { "on" } else { "off" }))
         }
         None => Ok("Mouse settings were never changed".into()),
     }
@@ -147,9 +154,9 @@ pub fn plan(cfg: &GamingConfig, extra_keep: &[String]) -> KillPlan {
     processes::plan_kill(&processes::list(), &kill_options(cfg, extra_keep))
 }
 
-/// Closes everything in the plan. Apps with a window are only *asked* to close (WM_CLOSE,
-/// up to 4 s), so an editor can show its Save dialog instead of losing work; windowless
-/// background processes are asked, then terminated after 2 s. **Worker thread** (≤ ~8 s).
+/// Closes everything in the plan. Apps with a window are only *asked* to close (WM_CLOSE, or
+/// Quit on macOS; up to 4 s), so an editor can show its Save dialog instead of losing work;
+/// windowless background processes are asked, then terminated after 2 s (Windows only). **Worker thread** (≤ ~8 s).
 pub fn execute(plan: &KillPlan) -> (String, bool) {
     let (windowed, background): (Vec<ProcessInfo>, Vec<ProcessInfo>) = plan.kill.iter().cloned().partition(|p| p.has_visible_window);
     let mut total = KillReport::default();
@@ -166,7 +173,9 @@ pub fn execute(plan: &KillPlan) -> (String, bool) {
             total.freed_bytes_estimate += p.working_set_bytes;
         }
         if !still.is_empty() {
-            let opts = ExecuteOptions { graceful_timeout: Duration::from_secs(2), terminate_after_timeout: true, ..ExecuteOptions::default() };
+            // A Mac app without a window can still hold unsaved work, so it is only ever asked.
+            let force = per_os!(win: true, mac: false);
+            let opts = ExecuteOptions { graceful_timeout: Duration::from_secs(2), terminate_after_timeout: force, ..ExecuteOptions::default() };
             merge(&mut total, processes::execute(&KillPlan { kill: still, keep: Vec::new() }, &opts));
         }
     }
@@ -185,7 +194,7 @@ fn app_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut seen = HashSet::new();
     names
         .filter(|n| seen.insert(n.to_lowercase()))
-        .map(|n| n.strip_suffix(".exe").or_else(|| n.strip_suffix(".EXE")).unwrap_or(n).to_owned())
+        .map(|n| wording::program_name(n).to_owned())
         .collect()
 }
 
@@ -237,7 +246,7 @@ pub fn demo_plan() -> KillPlan {
             pid,
             parent_pid: 1,
             exe_name: exe.into(),
-            exe_path: Some(std::path::PathBuf::from(format!("{dir}\\{exe}"))),
+            exe_path: Some(std::path::Path::new(dir).join(exe)),
             session_id: 1,
             is_elevated: Some(false),
             has_visible_window: window,
@@ -246,27 +255,54 @@ pub fn demo_plan() -> KillPlan {
             started: None,
         }
     };
-    let mut kill = vec![proc_("chrome.exe", r"C:\Program Files\Google\Chrome\Application", 1180, true)];
-    for mb in [310, 240, 220, 180, 150, 95] {
-        kill.push(proc_("chrome.exe", r"C:\Program Files\Google\Chrome\Application", mb, false));
-    }
-    kill.push(proc_("slack.exe", r"C:\Users\frodo\AppData\Local\slack\app-4.41", 420, true));
-    kill.push(proc_("slack.exe", r"C:\Users\frodo\AppData\Local\slack\app-4.41", 260, false));
-    kill.push(proc_("Teams.exe", r"C:\Program Files\WindowsApps\MSTeams", 610, true));
-    kill.push(proc_("Code.exe", r"C:\Users\frodo\AppData\Local\Programs\Microsoft VS Code", 540, true));
-    kill.push(proc_("Code.exe", r"C:\Users\frodo\AppData\Local\Programs\Microsoft VS Code", 390, false));
-    kill.push(proc_("OneDrive.exe", r"C:\Users\frodo\AppData\Local\Microsoft\OneDrive", 88, false));
-    kill.push(proc_("Dropbox.exe", r"C:\Program Files (x86)\Dropbox\Client", 140, false));
-    kill.push(proc_("Adobe Desktop Service.exe", r"C:\Program Files (x86)\Common Files\Adobe\Adobe Desktop Common\ADS", 120, false));
-    let keep = vec![
-        (proc_("BaradDur.exe", r"C:\Games\Barad-dur", 5214, true), KeepReason::Foreground),
-        (proc_("steam.exe", r"C:\Program Files (x86)\Steam", 540, true), KeepReason::Whitelisted),
-        (proc_("steamwebhelper.exe", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64", 480, false), KeepReason::ChildOfWhitelisted),
-        (proc_("Discord.exe", r"C:\Users\frodo\AppData\Local\Discord\app-1.0.9", 612, true), KeepReason::Whitelisted),
-        (proc_("Spotify.exe", r"C:\Users\frodo\AppData\Roaming\Spotify", 360, true), KeepReason::Whitelisted),
-        (proc_("explorer.exe", r"C:\Windows", 210, true), KeepReason::ProtectedName),
-        (proc_("sauron.exe", r"C:\Users\frodo\AppData\Local\Programs\Sauron", 96, true), KeepReason::CurrentProcess),
-    ];
+    #[cfg(windows)]
+    let (kill, keep) = {
+        let mut kill = vec![proc_("chrome.exe", r"C:\Program Files\Google\Chrome\Application", 1180, true)];
+        for mb in [310, 240, 220, 180, 150, 95] {
+            kill.push(proc_("chrome.exe", r"C:\Program Files\Google\Chrome\Application", mb, false));
+        }
+        kill.push(proc_("slack.exe", r"C:\Users\frodo\AppData\Local\slack\app-4.41", 420, true));
+        kill.push(proc_("slack.exe", r"C:\Users\frodo\AppData\Local\slack\app-4.41", 260, false));
+        kill.push(proc_("Teams.exe", r"C:\Program Files\WindowsApps\MSTeams", 610, true));
+        kill.push(proc_("Code.exe", r"C:\Users\frodo\AppData\Local\Programs\Microsoft VS Code", 540, true));
+        kill.push(proc_("Code.exe", r"C:\Users\frodo\AppData\Local\Programs\Microsoft VS Code", 390, false));
+        kill.push(proc_("OneDrive.exe", r"C:\Users\frodo\AppData\Local\Microsoft\OneDrive", 88, false));
+        kill.push(proc_("Dropbox.exe", r"C:\Program Files (x86)\Dropbox\Client", 140, false));
+        kill.push(proc_("Adobe Desktop Service.exe", r"C:\Program Files (x86)\Common Files\Adobe\Adobe Desktop Common\ADS", 120, false));
+        let keep = vec![
+            (proc_("BaradDur.exe", r"C:\Games\Barad-dur", 5214, true), KeepReason::Foreground),
+            (proc_("steam.exe", r"C:\Program Files (x86)\Steam", 540, true), KeepReason::Whitelisted),
+            (proc_("steamwebhelper.exe", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64", 480, false), KeepReason::ChildOfWhitelisted),
+            (proc_("Discord.exe", r"C:\Users\frodo\AppData\Local\Discord\app-1.0.9", 612, true), KeepReason::Whitelisted),
+            (proc_("Spotify.exe", r"C:\Users\frodo\AppData\Roaming\Spotify", 360, true), KeepReason::Whitelisted),
+            (proc_("explorer.exe", r"C:\Windows", 210, true), KeepReason::ProtectedName),
+            (proc_("sauron.exe", r"C:\Users\frodo\AppData\Local\Programs\Sauron", 96, true), KeepReason::CurrentProcess),
+        ];
+        (kill, keep)
+    };
+    #[cfg(target_os = "macos")]
+    let (kill, keep) = {
+        let mut kill = vec![proc_("Google Chrome", "/Applications/Google Chrome.app/Contents/MacOS", 1180, true)];
+        for mb in [310, 240, 220, 180, 150, 95] {
+            kill.push(proc_("Google Chrome", "/Applications/Google Chrome.app/Contents/Frameworks", mb, false));
+        }
+        kill.push(proc_("Slack", "/Applications/Slack.app/Contents/MacOS", 420, true));
+        kill.push(proc_("Slack", "/Applications/Slack.app/Contents/Frameworks", 260, false));
+        kill.push(proc_("Microsoft Teams", "/Applications/Microsoft Teams.app/Contents/MacOS", 610, true));
+        kill.push(proc_("Visual Studio Code", "/Applications/Visual Studio Code.app/Contents/MacOS", 540, true));
+        kill.push(proc_("Visual Studio Code", "/Applications/Visual Studio Code.app/Contents/Frameworks", 390, false));
+        kill.push(proc_("OneDrive", "/Applications/OneDrive.app/Contents/MacOS", 88, false));
+        kill.push(proc_("Dropbox", "/Applications/Dropbox.app/Contents/MacOS", 140, false));
+        let keep = vec![
+            (proc_("Barad-dur", "/Applications/Games/Barad-dur.app/Contents/MacOS", 5214, true), KeepReason::Foreground),
+            (proc_("Steam", "/Applications/Steam.app/Contents/MacOS", 540, true), KeepReason::Whitelisted),
+            (proc_("Discord", "/Applications/Discord.app/Contents/MacOS", 612, true), KeepReason::Whitelisted),
+            (proc_("Spotify", "/Applications/Spotify.app/Contents/MacOS", 360, true), KeepReason::Whitelisted),
+            (proc_("Finder", "/System/Library/CoreServices/Finder.app/Contents/MacOS", 210, true), KeepReason::ProtectedName),
+            (proc_("Sauron", "/Applications/Sauron.app/Contents/MacOS", 96, true), KeepReason::CurrentProcess),
+        ];
+        (kill, keep)
+    };
     KillPlan { kill, keep }
 }
 
@@ -305,8 +341,8 @@ mod tests {
         assert!((t.brightness - 0.7).abs() < 1e-5);
         assert_eq!(t.temperature_k, warmth_to_kelvin(60));
         // Below the safe floor gets clamped, never rejected.
-        assert!(tint_for(0, 0).brightness >= 0.5);
-        assert!(tint_for(50, 0).effective_multipliers(false).iter().all(|m| (*m - 0.5).abs() < 1e-5));
+        assert!(tint_for(0, 0).brightness >= f32::from(MIN_NIGHT_BRIGHTNESS) / 100.0 - 1e-5);
+        assert!(tint_for(50, 0).effective_multipliers(ALLOW_DARK).iter().all(|m| (*m - 0.5).abs() < 1e-5));
     }
 
     #[test]

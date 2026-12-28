@@ -1,14 +1,17 @@
 //! Pure window-layout geometry: rectangles, layouts, gaps, frame insets, cycling and
-//! display moves. Nothing here calls Win32, so all of it is unit-tested.
+//! display moves. Nothing here calls the operating system, so all of it is unit-tested.
 //!
-//! All coordinates are **physical screen pixels** (virtual-screen space, so they may be
-//! negative on monitors left of / above the primary one). A [`Rect`] is half-open like a
-//! Win32 `RECT`: `right` and `bottom` are exclusive.
+//! On Windows all coordinates are **physical screen pixels** (virtual-screen space), on macOS
+//! **points**, with y growing downwards on both. They may be negative on monitors left of / above
+//! the primary one. The functions don't care about the unit, except where they take a DPI or a
+//! scale: that says how many units make a logical pixel, so on macOS it is always 96 or 1. A
+//! [`Rect`] is half-open like a Win32 `RECT`: `right` and `bottom` are exclusive.
 
 use std::fmt;
 use std::time::{Duration, Instant};
 
-/// A rectangle in physical screen pixels (`right`/`bottom` exclusive, like Win32 `RECT`).
+/// A rectangle in physical screen pixels (Windows) or points (macOS); `right`/`bottom` are
+/// exclusive, like Win32 `RECT`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Rect {
     pub left: i32,
@@ -78,7 +81,7 @@ impl Rect {
 
 /// Thickness of a window's *invisible* frame on each side: how far the outer window rect
 /// (`GetWindowRect`) extends beyond the visible frame (`DWMWA_EXTENDED_FRAME_BOUNDS`).
-/// On Windows 10/11 this is typically `{7, 0, 7, 7}` at 100% scaling.
+/// On Windows 10/11 this is typically `{7, 0, 7, 7}` at 100% scaling. On macOS there is none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Insets {
     pub left: i32,
@@ -118,7 +121,8 @@ pub const fn outer_from_visible(visible: Rect, insets: Insets) -> Rect {
 }
 
 /// Converts a gap in logical pixels to physical pixels for the given DPI (96 = 100%).
-/// Negative gaps are treated as zero; a DPI of 0 is treated as 96.
+/// Negative gaps are treated as zero; a DPI of 0 is treated as 96. (macOS measures in points,
+/// which are logical pixels: there the right DPI is 96 on every display.)
 pub fn scale_gap(gap_logical: i32, dpi: u32) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi } as i64;
     ((gap_logical.max(0) as i64 * dpi + 48) / 96) as i32
@@ -128,8 +132,8 @@ macro_rules! layouts {
     ($( $(#[$doc:meta])* $variant:ident => $id:literal, $title:literal; )*) => {
         /// A window-management command, in the spirit of Raycast/Rectangle.
         ///
-        /// Fractions refer to the *work area* (monitor minus taskbar) of the window's
-        /// monitor. Thirds and fourths split vertically (rows) on portrait monitors.
+        /// Fractions refer to the *work area* (monitor minus taskbar, or minus menu bar and
+        /// Dock) of the window's monitor. Thirds and fourths split vertically (rows) on portrait monitors.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum Layout {
             $( $(#[$doc])* $variant, )*
@@ -229,7 +233,8 @@ pub struct LayoutContext<'a> {
     /// Work areas of all displays in [`monitors`](crate::monitors) order. Needed only for
     /// Next/Previous Display; `work_area` must be one of them.
     pub displays: &'a [Rect],
-    /// Scale factor of the window's display (DPI / 96). Used for the Reasonable Size cap.
+    /// Scale factor of the window's display (DPI / 96; always 1 on macOS, where coordinates are
+    /// points). Used for the Reasonable Size cap.
     pub scale: f64,
     /// Half-cycle step for Left/Right Half: 0 = ½, 1 = ⅔, 2 = ⅓.
     pub cycle_step: u8,
@@ -332,7 +337,7 @@ const REASONABLE_MAX: (f64, f64) = (1025.0, 900.0);
 /// Computes the *visible* rect a window should get for `layout`.
 ///
 /// * `work_area` — work area of the window's display.
-/// * `gap_px` — gap in physical pixels (see [`scale_gap`]), applied at screen edges and
+/// * `gap_px` — gap in the unit of the rects (see [`scale_gap`]), applied at screen edges and
 ///   between neighbouring cells. Clamped to ⅛ of the work area's short side.
 /// * `current` — the window's current visible rect (used by size-keeping layouts).
 ///

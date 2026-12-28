@@ -20,6 +20,7 @@ pub mod windows;
 
 use crate::app::title_job;
 use crate::theme::{Palette, SEMIBOLD, alpha, lerp};
+use crate::platform::wording::{ENTER_KEY, PRIMARY_KEY};
 use crate::ui_kit::{hint_ltr, keycaps_rtl};
 
 pub const ROW_H: f32 = 44.0;
@@ -101,6 +102,50 @@ pub enum Outcome {
     SetQuery(String),
     /// Ask the launcher to change its own state, then pop this view.
     App(AppCmd),
+    /// Do something to another app's window.
+    Job(Job),
+    /// The system doesn't let Sauron do this yet: say so, and bring up the system's own dialog.
+    #[cfg(target_os = "macos")]
+    NotAllowed(String),
+}
+
+/// Work on another app's window. On macOS that app has to answer, which can take a moment, so
+/// the launcher runs it on a worker thread and keeps the Eye open until the outcome is known.
+pub struct Job {
+    pub run: Box<dyn FnOnce() -> Result<(), JobError> + Send>,
+    /// What follows when it worked. When it didn't, the reason is shown and the Eye stays open.
+    pub then: After,
+}
+
+pub struct JobError {
+    pub text: String,
+    /// The user has to allow it first, see `Outcome::NotAllowed`.
+    #[cfg(target_os = "macos")]
+    pub not_allowed: bool,
+}
+
+impl Job {
+    /// `what` completes "Couldn't …" should `run` fail.
+    pub fn new(what: &str, then: After, run: impl FnOnce() -> Result<(), sauron_desktop::Error> + Send + 'static) -> Self {
+        let what = what.to_owned();
+        let run = move || {
+            run().map_err(|e| JobError {
+                text: format!("Couldn't {what}: {e}"),
+                #[cfg(target_os = "macos")]
+                not_allowed: matches!(e, sauron_desktop::Error::PermissionNeeded),
+            })
+        };
+        Self { run: Box::new(run), then }
+    }
+}
+
+/// What follows a successful [`Job`].
+#[derive(Clone, Debug)]
+pub enum After {
+    Hide,
+    HideWithToast(String),
+    /// Stay open and tell the view that this window is minimized now ([`View::minimized`]).
+    Minimized(isize),
 }
 
 /// Launcher-level changes a view can request.
@@ -115,8 +160,22 @@ pub enum AppCmd {
     PasteSnippet { id: u64, args: Vec<String>, paste: bool },
     /// Close every process in a plan (from Close Background Apps).
     RunKillPlan(sauron_gaming::processes::KillPlan),
-    /// Add an executable to / remove it from the gaming whitelist (the view stays open).
-    GamingWhitelist { exe: String, keep: bool },
+    /// Add an executable to the gaming whitelist (the view stays open).
+    AlwaysKeep(String),
+    /// Remove these entries, which keep an executable, from the gaming whitelist (stays open).
+    StopKeeping { exe: String, entries: Vec<String> },
+    /// This whitelist entry covers more than the executable: let the user change it in Settings.
+    EditWhitelist { exe: String, entry: String },
+    /// The user decided whether file search may look into the folders macOS guards (stays open).
+    #[cfg(target_os = "macos")]
+    ProtectedFolders(bool),
+}
+
+/// Something the user should know while a view is open, drawn above its footer.
+pub struct Notice {
+    pub text: String,
+    /// Labels of buttons; a click is reported to [`View::notice_clicked`].
+    pub buttons: Vec<&'static str>,
 }
 
 /// A key press delivered to a view that records shortcuts.
@@ -171,6 +230,14 @@ pub trait View {
     fn take_selection_request(&mut self) -> Option<usize> {
         None
     }
+    /// A window of another app has been minimized.
+    fn minimized(&mut self, _window: isize) {}
+    fn notice(&self) -> Option<Notice> {
+        None
+    }
+    fn notice_clicked(&mut self, _button: usize) -> Outcome {
+        Outcome::Stay
+    }
     /// For the launcher to reach a concrete view on the stack (e.g. to deliver script output).
     fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
         None
@@ -201,7 +268,33 @@ impl ViewState {
 #[derive(Default)]
 pub struct DrawEvents {
     pub run: Option<(usize, usize)>,
+    /// A button of the view's notice.
+    pub notice: Option<usize>,
     pub kept_rects: Vec<Rect>,
+}
+
+const NOTICE_BUTTON_H: f32 = 24.0;
+
+/// Text, button labels and height of a view's notice in a panel of this width.
+struct NoticeLayout {
+    text: std::sync::Arc<egui::Galley>,
+    buttons: Vec<std::sync::Arc<egui::Galley>>,
+    height: f32,
+}
+
+fn layout_notice(ui: &Ui, p: &Palette, notice: &Notice, width: f32) -> NoticeLayout {
+    let painter = ui.painter();
+    let buttons: Vec<_> =
+        notice.buttons.iter().map(|b| painter.layout_no_wrap((*b).to_owned(), FontId::proportional(12.5), p.text_primary)).collect();
+    let buttons_w: f32 = buttons.iter().map(|b| b.size().x + 28.0).sum();
+    let text = painter.layout(notice.text.clone(), FontId::proportional(12.5), p.text_secondary, (width - 58.0 - buttons_w).max(120.0));
+    let height = text.size().y.max(if buttons.is_empty() { 0.0 } else { NOTICE_BUTTON_H }) + 14.0;
+    NoticeLayout { text, buttons, height }
+}
+
+/// The room a view's notice takes in a panel of this width.
+pub fn notice_height(ui: &Ui, p: &Palette, view: &dyn View, width: f32) -> f32 {
+    view.notice().map_or(0.0, |n| layout_notice(ui, p, &n, width).height)
 }
 
 /// Draws `view` into `panel` (list on the left, detail on the right when the view has one).
@@ -222,7 +315,9 @@ pub fn draw(
     painter.rect_filled(panel, 16.0, p.surface_panel);
     painter.rect_stroke(panel, 16.0, Stroke::new(1.0, p.border_subtle), StrokeKind::Inside);
 
-    let body = Rect::from_min_max(panel.min, pos2(panel.right(), panel.bottom() - FOOTER_H));
+    let notice = view.notice().map(|n| layout_notice(ui, p, &n, panel.width()));
+    let notice_h = notice.as_ref().map_or(0.0, |n| n.height);
+    let body = Rect::from_min_max(panel.min, pos2(panel.right(), panel.bottom() - FOOTER_H - notice_h));
     let list_w = if view.has_detail() { (panel.width() * 0.42).max(260.0) } else { panel.width() };
     let list = Rect::from_min_size(body.min, vec2(list_w, body.height()));
     let n = view.rows().len();
@@ -293,6 +388,30 @@ pub fn draw(
         }
     }
 
+    // Notice
+    if let Some(n) = &notice {
+        let strip = Rect::from_min_max(pos2(panel.left() + 1.0, body.bottom()), pos2(panel.right() - 1.0, body.bottom() + n.height));
+        painter.rect_filled(strip, 0.0, alpha(p.accent, 0.07));
+        painter.circle_filled(pos2(strip.left() + 18.0, strip.center().y), 3.5, p.warn);
+        painter.galley(pos2(strip.left() + 32.0, strip.center().y - n.text.size().y / 2.0), n.text.clone(), p.text_secondary);
+        let mut right = strip.right() - 12.0;
+        for (i, label) in n.buttons.iter().enumerate().rev() {
+            let r = Rect::from_min_max(
+                pos2(right - label.size().x - 20.0, strip.center().y - NOTICE_BUTTON_H / 2.0),
+                pos2(right, strip.center().y + NOTICE_BUTTON_H / 2.0),
+            );
+            right = r.left() - 8.0;
+            let resp = ui.interact(r, Id::unique(("sauron-view-notice", i)), Sense::click());
+            let on = interactive && st.action_panel.is_none();
+            painter.rect_filled(r, 7.0, if on && resp.hovered() { p.surface_selected } else { p.surface_hover });
+            painter.rect_stroke(r, 7.0, Stroke::new(1.0, p.border_glow), StrokeKind::Inside);
+            painter.galley(r.center() - label.size() / 2.0, label.clone(), p.text_primary);
+            if on && resp.clicked() {
+                ev.notice = Some(i);
+            }
+        }
+    }
+
     // Footer
     let fy = panel.bottom() - FOOTER_H;
     painter.line_segment([pos2(panel.left() + 1.0, fy), pos2(panel.right() - 1.0, fy)], Stroke::new(1.0, p.border_subtle));
@@ -303,13 +422,13 @@ pub fn draw(
     if n > 0 {
         let actions = view.actions(st.selected.min(n - 1));
         if let Some(a0) = actions.first() {
-            x = hint_ltr(&painter, p, x, cy, &["↵"], &a0.label) + 16.0;
+            x = hint_ltr(&painter, p, x, cy, &[ENTER_KEY], &a0.label) + 16.0;
         }
         if let Some(a1) = actions.get(1) {
-            hint_ltr(&painter, p, x, cy, &["Ctrl", "↵"], &a1.label);
+            hint_ltr(&painter, p, x, cy, &[PRIMARY_KEY, ENTER_KEY], &a1.label);
         }
     }
-    let left = keycaps_rtl(&painter, p, pos2(panel.right() - 14.0, cy), &["Ctrl", "K"]);
+    let left = keycaps_rtl(&painter, p, pos2(panel.right() - 14.0, cy), &[PRIMARY_KEY, "K"]);
     let g = painter.layout_no_wrap("Actions".to_owned(), FontId::proportional(12.0), p.text_muted);
     painter.galley(pos2(left - 6.0 - g.size().x, cy - g.size().y / 2.0), g, p.text_muted);
 
@@ -337,8 +456,8 @@ pub fn draw(
             let col = if a.destructive { p.danger } else { p.text_primary };
             painter.text(pos2(r.left() + 12.0, r.center().y), Align2::LEFT_CENTER, &a.label, FontId::proportional(14.0), col);
             let keys: &[&str] = match i {
-                0 => &["↵"],
-                1 => &["Ctrl", "↵"],
+                0 => &[ENTER_KEY],
+                1 => &[PRIMARY_KEY, ENTER_KEY],
                 _ => &[],
             };
             if !keys.is_empty() {
@@ -398,7 +517,7 @@ fn draw_detail(ui: &Ui, painter: &egui::Painter, p: &Palette, d: &Detail, rect: 
             let mut y = body.bottom() - 4.0;
             for m in msgs.iter().rev() {
                 let shown: String = m.text.chars().take(6000).collect();
-                let color = if m.mine { p.text_primary } else { p.text_primary };
+                let color = p.text_primary;
                 let g = body_painter.layout(shown, FontId::proportional(13.0), color, wrap);
                 let bubble_h = g.size().y + 12.0;
                 let top = y - bubble_h;

@@ -14,9 +14,10 @@ use egui::{
 use crate::config::{self, Config};
 use crate::eye::{Eye, EyeFrame};
 use crate::frecency::Frecency;
-use crate::hotkey::{HotkeyAction, Hotkeys, spec_from_egui};
+use crate::hotkey::{HotkeyAction, Hotkeys, spec_from_egui, spelled};
 use crate::platform::media::{Media, MediaCmd};
 use crate::platform::stats::Stats;
+use crate::platform::wording::{self, ENTER_KEY, PRIMARY, PRIMARY_KEY, per_os};
 use crate::platform::{self, apps::AppEntry, autostart, paths, shell, system};
 use crate::providers::apps::{self as app_provider, IndexMsg};
 use crate::providers::calc::Calc;
@@ -73,7 +74,33 @@ pub enum Signal {
     WorkflowEffect(crate::automation::Effect),
     /// An automation finished: (name, result, ok).
     WorkflowDone(String, String, bool),
+    /// Work on another app's window finished, see [`views::Job`].
+    JobDone(Result<(), views::JobError>, views::After, Origin),
+    /// The text selected in the app the user came from (or why there is none), for the AI command
+    /// with this id.
+    Selection(String, Result<String, String>, Origin),
+    /// An API key was saved (`saved`) or removed, or that failed.
+    AiKey { provider: String, saved: bool, result: Result<(), String> },
+    /// The user has allowed what the snippet expander needs.
+    ExpanderAllowed,
+    /// Something started earlier didn't work out.
+    #[cfg(target_os = "macos")]
+    Problem(platform::Problem),
+    /// The user switched to Sauron with Cmd+Tab.
+    #[cfg(target_os = "macos")]
+    Activated,
     Quit,
+}
+
+/// Where background work was started from, which decides what its result may do.
+#[derive(Clone, Copy, Debug)]
+pub struct Origin {
+    /// Which opening of the Eye; `None` if it was closed (a hotkey, a link). A result for an
+    /// opening that is over is of no use any more.
+    showing: Option<u64>,
+    /// Started by a link or an automation. The user may not even be there, so no permission dialogs.
+    #[cfg_attr(windows, allow(dead_code))]
+    unattended: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -149,6 +176,32 @@ pub struct SauronApp {
     automations: crate::automation::Store,
     _scheduler: crate::automation::Scheduler,
     expander: Option<Expander>,
+    /// Why keywords don't expand; shown the next time the Eye opens.
+    expander_problem: Option<String>,
+    /// What else went wrong while the Eye was closed, and when.
+    problem: Option<(String, Instant)>,
+    /// Counts how often the Eye has opened, see [`Origin`].
+    showing: u64,
+    /// A link or an automation is being carried out, see [`Origin`].
+    unattended: bool,
+    /// Links that were carried out together leave behind their requests to open the Eye:
+    /// how many, and when.
+    spare_summons: (usize, f64),
+    /// Whether the user has been told that the media keys need a permission.
+    #[cfg(target_os = "macos")]
+    explained_media_keys: bool,
+    /// When a restart or the like was last asked for by hand.
+    #[cfg(target_os = "macos")]
+    system_asked_at: Option<Instant>,
+    /// When the Eye was last closed.
+    #[cfg(target_os = "macos")]
+    closed_at: Instant,
+    /// A thread is waiting for the permission the expander needs.
+    awaiting_expander: bool,
+    /// Work on another app's window that is still running.
+    job: Option<std::thread::JoinHandle<()>>,
+    /// Another app is being asked for its selection and may come to the front meanwhile.
+    reading_selection: bool,
     ai_commands: Vec<sauron_ai::AiCommand>,
     files: Option<FileIndex>,
     scripts: Vec<ScriptCommand>,
@@ -163,6 +216,8 @@ pub struct SauronApp {
     ai_ready: bool,
     settings: SettingsUi,
     save_at: Option<f64>,
+    /// Feature settings were typed or dragged but not applied yet.
+    unapplied: bool,
 
     apps: Vec<AppEntry>,
     catalog: Vec<Item>,
@@ -221,11 +276,14 @@ pub struct SauronApp {
 impl SauronApp {
     pub fn new(cc: &eframe::CreationContext<'_>, mut cfg: Config, config_error: Option<String>, opts: Options) -> Self {
         let ctx = cc.egui_ctx.clone();
-        // The Windows "Run" entry is the source of truth for launch-at-login.
+        // The login item (on Windows the "Run" entry) is the source of truth for launch-at-login.
         autostart::repair();
         cfg.launch_at_login = autostart::is_enabled();
         platform::deeplink::ensure_registered();
         theme::install_fonts(&ctx);
+        // egui would quit on Cmd+Q, and with it the hotkeys, automations and clipboard history.
+        #[cfg(target_os = "macos")]
+        ctx.options_mut(|o| o.quit_shortcuts.clear());
         let palette = Palette::from_config(&cfg.theme);
         theme::apply_visuals(&ctx, &palette);
 
@@ -234,7 +292,7 @@ impl SauronApp {
         if let Some(w) = &win {
             w.prepare();
         } else {
-            log::error!("no Win32 window handle; show/hide will not work");
+            log::error!("no native window handle; show/hide will not work");
         }
 
         let mut hotkeys = Hotkeys::new(tx.clone(), ctx.clone());
@@ -248,16 +306,29 @@ impl SauronApp {
                 ctx.request_repaint();
             });
         }
+        #[cfg(target_os = "macos")]
+        {
+            let signal = {
+                let (tx, ctx) = (tx.clone(), ctx.clone());
+                move |s: Signal| {
+                    let _ = tx.send(s);
+                    ctx.request_repaint();
+                }
+            };
+            let (quit, activated) = (signal.clone(), signal.clone());
+            platform::on_problem(move |p| signal(Signal::Problem(p)));
+            platform::on_terminate(move || quit(Signal::Quit));
+            platform::instance::listen_for_activation(move || activated(Signal::Activated));
+        }
         let (index_tx, index_rx) = channel();
         app_provider::spawn_index(ctx.clone(), index_tx.clone(), HashSet::new());
-        launchables_provider::spawn_discovery(ctx.clone(), index_tx.clone(), launchables_provider::script_dirs(&cfg), cfg.scripts.enabled, HashSet::new());
+        launchables_provider::spawn_discovery(ctx.clone(), index_tx.clone(), &cfg, HashSet::new());
 
         let automations = crate::automation::Store::load();
         let scheduler = crate::automation::Scheduler::spawn(
             automations.clone(),
             tx.clone(),
             ctx.clone(),
-            std::sync::Arc::new(platform::window::foreground_is_fullscreen),
             std::sync::Arc::new(crate::gaming::reapply_tint),
         );
 
@@ -278,6 +349,21 @@ impl SauronApp {
             automations,
             _scheduler: scheduler,
             expander: None,
+            expander_problem: None,
+            problem: None,
+            showing: 0,
+            unattended: false,
+            spare_summons: (0, 0.0),
+            #[cfg(target_os = "macos")]
+            explained_media_keys: false,
+            #[cfg(target_os = "macos")]
+            system_asked_at: None,
+            // Starting up can make Sauron the active app for a moment, too.
+            #[cfg(target_os = "macos")]
+            closed_at: Instant::now() + Duration::from_secs(2),
+            awaiting_expander: false,
+            job: None,
+            reading_selection: false,
             ai_commands: sauron_ai::builtin_commands(),
             files: spawn_files(&cfg),
             scripts: Vec::new(),
@@ -291,6 +377,7 @@ impl SauronApp {
             ai_ready: ai_is_ready(&cfg),
             settings,
             save_at: None,
+            unapplied: false,
             ctx: ctx.clone(),
             cfg,
             palette,
@@ -408,7 +495,7 @@ impl SauronApp {
             let alias_label = if self.cfg.aliases.contains_key(&item.id) { "Change Alias…" } else { "Set Alias…" };
             item.actions.push(crate::search::ActionEntry::new(alias_label, Action::PromptAlias(item.id.clone())).meta());
             let hotkey_label = match self.cfg.item_hotkeys.get(&item.id) {
-                Some(h) => format!("Change Hotkey ({})…", h.keys),
+                Some(h) => format!("Change Hotkey ({})…", spelled(&h.keys)),
                 None => "Set Hotkey…".to_owned(),
             };
             item.actions.push(crate::search::ActionEntry::new(hotkey_label, Action::PromptHotkey(item.id.clone())).meta());
@@ -435,7 +522,7 @@ impl SauronApp {
         self.last_index = Instant::now();
         let have: HashSet<String> = self.icons.keys().cloned().collect();
         app_provider::spawn_index(self.ctx.clone(), self.index_tx.clone(), have.clone());
-        launchables_provider::spawn_discovery(self.ctx.clone(), self.index_tx.clone(), launchables_provider::script_dirs(&self.cfg), self.cfg.scripts.enabled, have);
+        launchables_provider::spawn_discovery(self.ctx.clone(), self.index_tx.clone(), &self.cfg, have);
     }
 
     /// Runs an automation's steps on a worker thread; effects come back as signals.
@@ -472,14 +559,18 @@ impl SauronApp {
             Effect::RunCommandByTitle(title) => {
                 let t = title.trim().to_lowercase();
                 match self.catalog.iter().find(|i| i.title.to_lowercase() == t).map(|i| i.id.clone()) {
-                    Some(id) => self.run_by_id(&id),
-                    None => log::warn!("automation: no command titled {title:?}"),
+                    Some(id) => self.run_unattended(&id),
+                    None => {
+                        log::warn!("automation: no command titled {title:?}");
+                        self.tell(format!("Automation: there is no command called “{}”", title.trim()));
+                    }
                 }
             }
             Effect::LaunchApp(app) => {
                 let a = app.trim();
-                if std::path::Path::new(a).exists() || a.contains("://") {
-                    shell::open(a);
+                let path = web::expand_env(a);
+                if std::path::Path::new(&path).exists() || a.contains("://") {
+                    shell::open(if a.contains("://") { a } else { &path });
                     return;
                 }
                 let al = a.to_lowercase();
@@ -491,8 +582,11 @@ impl SauronApp {
                     .or_else(|| self.catalog.iter().filter(|i| i.id.starts_with("app:")).find(|i| i.title.to_lowercase().contains(&al)))
                     .map(|i| i.id.clone());
                 match found {
-                    Some(id) => self.run_by_id(&id),
-                    None => log::warn!("automation: no app named {app:?}"),
+                    Some(id) => self.run_unattended(&id),
+                    None => {
+                        log::warn!("automation: no app named {app:?}");
+                        self.tell(format!("Automation: there is no app called “{a}”"));
+                    }
                 }
             }
             Effect::Open(target) => shell::open(target.trim()),
@@ -665,9 +759,10 @@ impl SauronApp {
 
     /// Starts, reconfigures or stops the system-wide snippet expander to match the config.
     fn apply_expander(&mut self) {
-        // The low-level keyboard hook only exists while there is a keyword to expand.
+        // The low-level keyboard hook only exists while there is a keyword to expand, and never
+        // in screenshot mode, which leaves the rest of the system alone.
         let has_keywords = self.snippets.as_ref().is_some_and(|s| !s.keywords().is_empty());
-        let want = self.cfg.snippets.expansion && has_keywords;
+        let want = self.cfg.snippets.expansion && has_keywords && !self.demo;
         let config = expander_config(&self.cfg);
         match (&self.expander, want) {
             (Some(e), true) => e.set_config(config),
@@ -681,8 +776,17 @@ impl SauronApp {
                     }
                     ctx
                 }) {
-                    Ok(e) => self.expander = Some(e),
-                    Err(e) => log::error!("snippet expander: {e}"),
+                    Ok(e) => {
+                        self.expander = Some(e);
+                        self.expander_problem = None;
+                    }
+                    Err(e) => {
+                        log::error!("snippet expander: {e}");
+                        if e.is_permission() && !self.awaiting_expander {
+                            self.expander_problem = Some(format!("Snippets can't expand yet: {e}"));
+                            self.await_expander_permission();
+                        }
+                    }
                 }
             }
             (Some(_), false) => {
@@ -694,8 +798,132 @@ impl SauronApp {
         }
     }
 
+    /// Starts the expander as soon as the user has allowed it, without a restart.
+    fn await_expander_permission(&mut self) {
+        if std::mem::replace(&mut self.awaiting_expander, true) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new().name("sauron-await-permission".into()).spawn(move || {
+            while !sauron_snippets::expander::permission_granted() {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            let _ = tx.send(Signal::ExpanderAllowed);
+            ctx.request_repaint();
+        });
+        self.awaiting_expander = spawned.is_ok();
+    }
+
+    /// Whether the system lets Sauron work in other apps, for which macOS wants the
+    /// Accessibility permission. If not, says what to do and lets macOS show its own dialog.
+    fn may_control_apps(&mut self) -> bool {
+        #[cfg(target_os = "macos")]
+        if !sauron_mac::permissions::accessibility() {
+            self.ask_for_accessibility(sauron_mac::Error::NotTrusted.to_string(), self.unattended);
+            return false;
+        }
+        true
+    }
+
+    /// `unattended`: see [`Origin`]; then it only says what is missing.
+    #[cfg(target_os = "macos")]
+    fn ask_for_accessibility(&mut self, why: String, unattended: bool) {
+        self.tell(why);
+        if !self.demo && !unattended {
+            sauron_mac::permissions::prompt_accessibility();
+        }
+    }
+
+    /// Tells the user what went wrong: now if the Eye is open, else when it opens next.
+    fn tell(&mut self, what: String) {
+        if self.is_open() {
+            self.toast(what, self.palette.warn, 8.0);
+        } else {
+            self.problem = Some((what, Instant::now()));
+        }
+    }
+
+    /// Whether the user has the Eye in front of them, and it isn't about to close.
+    fn is_open(&self) -> bool {
+        self.visible && self.hide_at.is_none()
+    }
+
+    fn origin(&self) -> Origin {
+        Origin { showing: self.is_open().then_some(self.showing), unattended: self.unattended }
+    }
+
+    /// Runs work on another app's window; one at a time, so a second Enter does nothing.
+    fn run_job(&mut self, job: views::Job) {
+        let origin = self.origin();
+        if cfg!(windows) {
+            // Answers at once, and Windows lets only the foreground window's thread hand over the foreground.
+            self.job_done((job.run)(), job.then, origin);
+            return;
+        }
+        if self.job.as_ref().is_some_and(|j| !j.is_finished()) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.job = std::thread::Builder::new()
+            .name("sauron-window-job".into())
+            .spawn(move || {
+                let _ = tx.send(Signal::JobDone((job.run)(), job.then, origin));
+                ctx.request_repaint();
+            })
+            .ok();
+    }
+
+    fn job_done(&mut self, result: Result<(), views::JobError>, then: views::After, origin: Origin) {
+        if let Err(e) = &result {
+            log::warn!("{}", e.text);
+            #[cfg(target_os = "macos")]
+            if e.not_allowed {
+                self.ask_for_accessibility(e.text.clone(), origin.unattended);
+                return;
+            }
+        }
+        if !self.is_open() || origin.showing != Some(self.showing) {
+            // Usually the other app came to the front, which closed the Eye.
+            if let (Err(e), None) = (result, origin.showing) {
+                self.tell(e.text); // the Eye wasn't open in the first place
+            }
+            return;
+        }
+        match (result, then) {
+            (Ok(()), views::After::Hide) => self.begin_hide(0.14, "window action"),
+            (Ok(()), views::After::HideWithToast(t)) => self.apply_outcome(Outcome::HideWithToast(t)),
+            (Ok(()), views::After::Minimized(window)) => {
+                if let Some((view, _)) = self.views.last_mut() {
+                    view.minimized(window);
+                }
+            }
+            (Err(e), _) => self.toast(e.text, self.palette.warn, 3.5),
+        }
+    }
+
+    /// Saves (`Some`) or removes an API key. The system may have to ask the user first, so not
+    /// on this thread.
+    fn change_ai_key(&mut self, provider: String, key: Option<String>) {
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let id = provider.clone();
+        let spawned = std::thread::Builder::new().name("sauron-ai-key".into()).spawn(move || {
+            let result = match &key {
+                Some(k) => sauron_ai::secrets::set_key(&id, k),
+                None => sauron_ai::secrets::delete_key(&id),
+            };
+            let _ = tx.send(Signal::AiKey { provider: id, saved: key.is_some(), result: result.map_err(|e| e.to_string()) });
+            ctx.request_repaint();
+        });
+        if let Err(e) = spawned {
+            self.settings.ai_key_done(provider, true, &Err(e.to_string()));
+        }
+    }
+
     /// Renders a snippet with positional argument values, then pastes or copies it.
     fn paste_snippet(&mut self, id: u64, args: Vec<String>, paste: bool) {
+        if paste && !self.may_control_apps() {
+            return;
+        }
         let Some(store) = &self.snippets else { return };
         let Some(snippet) = store.get(id) else {
             self.toast("That snippet is gone", self.palette.warn, 2.0);
@@ -741,12 +969,46 @@ impl SauronApp {
     fn run_ai_command(&mut self, id: &str) {
         let Some(cmd) = self.ai_commands.iter().find(|c| c.id == id).cloned() else { return };
         if !self.ai_ready {
+            self.open_launcher();
             self.toast("Add an AI key first (Settings → Features → AI)", self.palette.warn, 3.0);
             return;
         }
-        let Some(selection) = platform::selection::capture(self.prev_foreground) else {
-            self.toast("Select some text in the window you came from, then run this", self.palette.warn, 3.5);
+        #[cfg(target_os = "macos")]
+        if !sauron_mac::permissions::accessibility() {
+            self.open_launcher(); // where it says why nothing happens
+        }
+        if !self.may_control_apps() {
             return;
+        }
+        let target = self.prev_foreground;
+        let origin = self.origin();
+        if cfg!(windows) {
+            let selection = platform::selection::capture(target);
+            self.open_launcher();
+            self.ask_about_selection(&cmd.id, selection);
+            return;
+        }
+        // The other app has to answer, which can take a second.
+        if std::mem::replace(&mut self.reading_selection, true) {
+            return;
+        }
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let spawned = std::thread::Builder::new().name("sauron-selection".into()).spawn(move || {
+            let _ = tx.send(Signal::Selection(cmd.id, platform::selection::capture(target), origin));
+            ctx.request_repaint();
+        });
+        self.reading_selection = spawned.is_ok();
+    }
+
+    /// Opens the chat for an AI command, now that the selection it is about is known.
+    fn ask_about_selection(&mut self, id: &str, selection: Result<String, String>) {
+        let Some(cmd) = self.ai_commands.iter().find(|c| c.id == id).cloned() else { return };
+        let selection = match selection {
+            Ok(text) => text,
+            Err(why) => {
+                self.toast(why, self.palette.warn, 5.0);
+                return;
+            }
         };
         let rendered = Template::parse(&cmd.prompt_template).render(&SnippetContext::new().with_encoding(Encoding::None).with_selection(selection));
         match self.ai_chat(Some(rendered.text)) {
@@ -760,8 +1022,14 @@ impl SauronApp {
             let tex = self.ctx.load_texture(format!("icon:{id}"), img, TextureOptions::LINEAR);
             self.icons.insert(id, tex);
         }
-        self.games = d.games;
-        self.scripts = d.scripts.commands;
+        if let Some(games) = d.games {
+            self.games = games;
+        }
+        let Some(scripts) = d.scripts else {
+            self.rebuild_catalog();
+            return;
+        };
+        self.scripts = scripts.commands;
         if self.scripts.iter().any(|c| c.auto_refreshes()) {
             let refresher = self.refresher.get_or_insert_with(|| {
                 let ctx = self.ctx.clone();
@@ -880,16 +1148,16 @@ impl SauronApp {
                         return;
                     }
                     self.last_toggle = now;
-                    if self.visible && self.hide_at.is_none() {
+                    if self.is_open() {
                         self.begin_hide(0.11, "toggle");
                     } else {
                         self.show(Mode::Launcher);
                     }
                 }
                 HotkeyAction::Settings => {
-                    if self.visible && self.hide_at.is_none() && self.mode == Mode::Settings {
+                    if self.is_open() && self.mode == Mode::Settings {
                         self.begin_hide(0.11, "settings toggle");
-                    } else if self.visible && self.hide_at.is_none() {
+                    } else if self.is_open() {
                         self.enter_settings();
                     } else {
                         self.show(Mode::Settings);
@@ -903,17 +1171,26 @@ impl SauronApp {
                 HotkeyAction::Mute => self.media.send(MediaCmd::KeyMute),
             },
             Signal::Summon => {
-                if let Some(url) = platform::deeplink::take_pending() {
-                    self.handle_deeplink(&url);
+                let links = platform::deeplink::take_pending();
+                if !links.is_empty() {
+                    self.spare_summons = (links.len() - 1, now);
+                    for url in links {
+                        self.handle_deeplink(&url);
+                    }
                     return;
                 }
-                if !self.visible || self.hide_at.is_some() {
+                let (spare, since) = self.spare_summons;
+                if spare > 0 && now - since < 1.0 {
+                    self.spare_summons.0 -= 1; // from a link that has been dealt with already
+                    return;
+                }
+                if !self.is_open() {
                     let mode = if std::mem::take(&mut self.pending_settings) { Mode::Settings } else { Mode::Launcher };
                     self.show(mode);
                 }
             }
             Signal::OpenSettings => {
-                if self.visible && self.hide_at.is_none() {
+                if self.is_open() {
                     self.enter_settings();
                 } else {
                     self.show(Mode::Settings);
@@ -942,6 +1219,59 @@ impl SauronApp {
                 }
                 self.rebuild_catalog();
             }
+            Signal::JobDone(result, then, origin) => self.job_done(result, then, origin),
+            Signal::Selection(id, selection, origin) => {
+                self.reading_selection = false;
+                if origin.showing.is_some_and(|n| !self.is_open() || n != self.showing) {
+                    return; // closed meanwhile
+                }
+                if self.is_open() {
+                    // Copying there may have brought the other app to the front; the answer opens here.
+                    #[cfg(target_os = "macos")]
+                    if let Some(w) = &self.win {
+                        self.seen_focus = false;
+                        w.focus();
+                    }
+                }
+                self.open_launcher();
+                self.ask_about_selection(&id, selection);
+            }
+            #[cfg(target_os = "macos")]
+            Signal::Problem(platform::Problem::NoMediaKeys) => {
+                if !std::mem::replace(&mut self.explained_media_keys, true) {
+                    let why = "Play and skip need a permission: allow Sauron under System Settings → Privacy & Security → Accessibility";
+                    self.ask_for_accessibility(why.into(), false);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Signal::Problem(platform::Problem::Failed(what)) => {
+                // macOS asks only once whether Sauron may control an app, and then remembers a "no".
+                // Longer ago than this, the user has given up on it.
+                let by_hand = self.system_asked_at.take().is_some_and(|t| t.elapsed() < Duration::from_secs(150));
+                if by_hand && what == sauron_mac::script::NOT_AUTHORIZED {
+                    use sauron_mac::permissions::{Pane, open_settings};
+                    if let Err(e) = open_settings(Pane::Automation) {
+                        log::warn!("{e}");
+                    }
+                }
+                self.tell(what);
+            }
+            #[cfg(target_os = "macos")]
+            Signal::Activated => {
+                // Right after closing it is macOS sorting out who comes next, not the user.
+                if self.cfg.show_in_taskbar && !self.visible && self.closed_at.elapsed() > Duration::from_secs(1) {
+                    self.show(Mode::Launcher);
+                }
+            }
+            Signal::AiKey { provider, saved, result } => {
+                self.settings.ai_key_done(provider, saved, &result);
+                self.apply_features();
+            }
+            Signal::ExpanderAllowed => {
+                self.awaiting_expander = false;
+                self.expander_problem = None;
+                self.apply_expander();
+            }
             Signal::ToggleTaskbar => {
                 self.cfg.show_in_taskbar = !self.cfg.show_in_taskbar;
                 self.apply_taskbar();
@@ -957,6 +1287,7 @@ impl SauronApp {
 
     fn show(&mut self, mode: Mode) {
         log::debug!("show {mode:?}");
+        self.showing += 1;
         self.hide_at = None;
         self.close_at = None;
         self.mode = mode;
@@ -973,7 +1304,7 @@ impl SauronApp {
         self.seen_focus = false;
         self.last_pointer = None;
         self.pointer_active_until = 0.0;
-        self.views.clear();
+        self.drop_views();
         if std::mem::take(&mut self.demo_view) {
             // Dev aid: render the view framework without a backend.
             let q = std::mem::take(&mut self.query);
@@ -1015,11 +1346,25 @@ impl SauronApp {
         self.visible = true;
         self.eye.summon();
         self.shown_at = self.eye.now();
+        // Something from hours ago would only confuse.
+        let recent = self.problem.take().filter(|(_, at)| at.elapsed() < Duration::from_secs(15 * 60));
+        if let Some(problem) = recent.map(|(what, _)| what).or_else(|| self.expander_problem.take()) {
+            self.toast(problem, self.palette.warn, 8.0);
+        }
         self.media.set_active(true);
         if self.last_index.elapsed() > REINDEX_AFTER {
             self.reindex();
         }
         self.ctx.request_repaint();
+    }
+
+    /// Opens the Eye if it is closed, and leaves Settings if they are open.
+    fn open_launcher(&mut self) {
+        if !self.is_open() {
+            self.show(Mode::Launcher);
+        } else if self.mode == Mode::Settings {
+            self.leave_settings();
+        }
     }
 
     fn enter_settings(&mut self) {
@@ -1030,6 +1375,7 @@ impl SauronApp {
 
     fn leave_settings(&mut self) {
         self.stop_recording();
+        self.apply_typed();
         self.mode = Mode::Launcher;
         self.cursor_to_end = true;
     }
@@ -1054,7 +1400,19 @@ impl SauronApp {
         if !already_away && let Some(w) = &self.win {
             w.hide(self.cfg.show_in_taskbar);
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.closed_at = Instant::now();
+        }
         self.stop_recording();
+        self.apply_typed();
+        // A prompt that listens for a shortcut holds back the hotkeys, the one for the Eye included.
+        // The other views stay until the next opening, since an AI answer may still be coming in.
+        let recording = self.views.iter().any(|(v, _)| v.captures_keys());
+        self.views.retain(|(v, _)| !v.captures_keys());
+        if recording {
+            self.apply_shortcuts();
+        }
         self.media.set_active(false);
         self.query.clear();
         self.results.clear();
@@ -1161,7 +1519,17 @@ impl SauronApp {
         theme::apply_visuals(&self.ctx, &self.palette);
     }
 
+    /// Applies feature settings that were typed or dragged, once the user is done with them.
+    fn apply_typed(&mut self) {
+        if std::mem::take(&mut self.unapplied) {
+            self.apply_features();
+        }
+    }
+
     fn apply_shortcuts(&mut self) {
+        if self.demo {
+            return; // see Options::demo
+        }
         let errors = self.hotkeys.apply(&self.cfg.shortcuts, &self.cfg.item_hotkeys);
         self.settings.errors = errors.actions;
         self.settings.item_errors = errors.items;
@@ -1331,27 +1699,33 @@ impl SauronApp {
                 match self.prev_foreground {
                     Some(hwnd) => {
                         let opts = sauron_desktop::LayoutOptions { gap: self.cfg.windows.gap, cycle: self.cfg.windows.cycle_halves };
-                        match sauron_desktop::apply_layout(hwnd, layout, &opts) {
-                            Ok(()) => self.begin_hide(BLINK, "action"),
-                            Err(e) => self.toast(format!("Couldn't arrange that window: {e}"), self.palette.warn, 3.5),
-                        }
+                        self.run_job(views::Job::new("arrange that window", views::After::Hide, move || {
+                            sauron_desktop::apply_layout(hwnd, layout, &opts)
+                        }));
                     }
                     None => self.toast("Open Sauron from the window you want to arrange", self.palette.warn, 3.0),
                 }
             }
             Action::Desktop(cmd) => {
                 remember(self);
-                self.begin_hide(BLINK, "action");
                 // May wait up to 0.5 s for the user's modifier keys to come up.
-                let _ = std::thread::Builder::new().name("sauron-desktop".into()).spawn(move || {
+                let run = move || {
                     use sauron_desktop::Direction;
-                    let r = match cmd {
+                    match cmd {
                         crate::search::DesktopCmd::Next => sauron_desktop::switch_desktop(Direction::Right),
                         crate::search::DesktopCmd::Previous => sauron_desktop::switch_desktop(Direction::Left),
                         crate::search::DesktopCmd::New => sauron_desktop::new_desktop(),
                         crate::search::DesktopCmd::Close => sauron_desktop::close_desktop(),
-                    };
-                    if let Err(e) = r {
+                    }
+                };
+                if cfg!(target_os = "macos") {
+                    // The Eye stays until it worked: macOS may want a permission or a setting changed first.
+                    self.run_job(views::Job::new("switch desktops", views::After::Hide, run));
+                    return;
+                }
+                self.begin_hide(BLINK, "action");
+                let _ = std::thread::Builder::new().name("sauron-desktop".into()).spawn(move || {
+                    if let Err(e) = run() {
                         log::warn!("desktop command {cmd:?}: {e}");
                     }
                 });
@@ -1419,6 +1793,11 @@ impl SauronApp {
                 shell::open(&target);
                 self.begin_hide(BLINK, "action");
             }
+            Action::Edit(path) => {
+                remember(self);
+                shell::edit(&path);
+                self.begin_hide(BLINK, "action");
+            }
             Action::Reveal(path) => {
                 remember(self);
                 shell::reveal(&path);
@@ -1426,6 +1805,10 @@ impl SauronApp {
             }
             Action::System(cmd) => {
                 remember(self);
+                #[cfg(target_os = "macos")]
+                {
+                    self.system_asked_at = (!self.unattended).then(Instant::now);
+                }
                 system::run(cmd);
                 self.begin_hide(BLINK, "action");
             }
@@ -1441,7 +1824,7 @@ impl SauronApp {
     fn handle_launcher_keys(&mut self, ctx: &egui::Context) {
         let (ctrl_enter, enter, esc, down, up, ctrl_n, ctrl_p, pgdn, pgup, tab, ctrl_k, ctrl_comma) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::CTRL, Key::Enter),
+                i.consume_key(PRIMARY, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -1451,8 +1834,8 @@ impl SauronApp {
                 i.consume_key(Modifiers::NONE, Key::PageDown),
                 i.consume_key(Modifiers::NONE, Key::PageUp),
                 i.consume_key(Modifiers::NONE, Key::Tab),
-                i.consume_key(Modifiers::CTRL, Key::K),
-                i.consume_key(Modifiers::CTRL, Key::Comma),
+                i.consume_key(PRIMARY, Key::K),
+                i.consume_key(PRIMARY, Key::Comma),
             )
         });
 
@@ -1536,19 +1919,8 @@ impl SauronApp {
     fn handle_settings_keys(&mut self, ctx: &egui::Context) {
         if let Some(action) = self.settings.recording {
             // Capture the next key press for the shortcut being recorded.
-            let mut captured: Option<(Key, Modifiers)> = None;
-            ctx.input_mut(|i| {
-                i.events.retain(|e| match e {
-                    Event::Key { key, pressed: true, modifiers, .. } if captured.is_none() => {
-                        captured = Some((*key, *modifiers));
-                        false
-                    }
-                    Event::Key { .. } | Event::Text(_) => false,
-                    _ => true,
-                });
-            });
-            if let Some((key, mods)) = captured {
-                let bare = !(mods.ctrl || mods.alt || mods.shift);
+            if let Some((key, mods)) = ctx.input_mut(take_key_press) {
+                let bare = !wording::has_modifier(mods);
                 if key == Key::Escape && bare {
                     self.stop_recording();
                 } else if matches!(key, Key::Backspace | Key::Delete) && bare {
@@ -1560,15 +1932,27 @@ impl SauronApp {
                     self.stop_recording();
                     self.mark_dirty();
                 } else {
-                    self.settings.notice = Some("Add Ctrl, Alt or Shift (bare keys would hijack typing). F-keys work alone.".into());
+                    self.settings.notice = Some(format!("Add {} (bare keys would hijack typing). F-keys work alone.", wording::MODIFIER_NAMES));
                 }
             }
             return;
         }
         let (esc, ctrl_comma) =
-            ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::CTRL, Key::Comma)));
+            ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(PRIMARY, Key::Comma)));
         if esc || ctrl_comma {
             self.leave_settings();
+        }
+    }
+
+    /// Cmd+Q and Cmd+W close the Eye. Quitting is in the menu bar menu, because the hotkeys,
+    /// automations and clipboard history would go with it.
+    #[cfg(target_os = "macos")]
+    fn handle_close_keys(&mut self, ctx: &egui::Context) {
+        if self.settings.recording.is_some() || self.views.last().is_some_and(|(v, _)| v.captures_keys()) {
+            return; // it may be the shortcut the user wants
+        }
+        if ctx.input_mut(|i| i.consume_key(PRIMARY, Key::Q) || i.consume_key(PRIMARY, Key::W)) {
+            self.begin_hide(0.11, "close keys");
         }
     }
 
@@ -1594,7 +1978,7 @@ impl SauronApp {
         painter.circle_stroke(ic + vec2(-2.0, -2.0), 7.5, Stroke::new(2.0, p.accent));
         painter.line_segment([ic + vec2(3.5, 3.5), ic + vec2(8.5, 8.5)], Stroke::new(2.6, p.accent));
 
-        let hint_left = keycaps_rtl(&painter, &p, pos2(bar.right() - 16.0, bar.center().y), &["Ctrl", "K"]);
+        let hint_left = keycaps_rtl(&painter, &p, pos2(bar.right() - 16.0, bar.center().y), &[PRIMARY_KEY, "K"]);
 
         // Breadcrumb chip for a pushed view ("Clipboard History ›").
         let mut text_left = bar.left() + 50.0;
@@ -1624,7 +2008,10 @@ impl SauronApp {
             .align(Align2::LEFT_CENTER)
             .desired_width(te_rect.width());
         let resp = ui.put(te_rect, edit);
-        if self.hide_at.is_none() && !resp.has_focus() {
+        if self.views.last().is_some_and(|(v, _)| v.captures_keys()) {
+            // While it has the focus, macOS takes Option+N for the beginning of an ñ.
+            resp.surrender_focus();
+        } else if self.hide_at.is_none() && !resp.has_focus() {
             resp.request_focus();
         }
         if self.cursor_to_end {
@@ -1701,7 +2088,7 @@ impl SauronApp {
 
             let confirming = self.confirm.as_deref() == Some(item.id.as_str());
             let (label, label_col) = if confirming {
-                ("Press ↵ again to confirm".to_owned(), p.warn)
+                (format!("Press {ENTER_KEY} again to confirm"), p.warn)
             } else if item.favorite {
                 (format!("★ {}", item.kind.label()), p.accent_soft)
             } else {
@@ -1730,13 +2117,13 @@ impl SauronApp {
             if let Some(item) = self.results.get(self.selected) {
                 let mut x = panel.left() + 16.0;
                 if let Some(a0) = item.actions.first() {
-                    x = hint_ltr(&painter, &p, x, cy, &["↵"], &a0.label) + 16.0;
+                    x = hint_ltr(&painter, &p, x, cy, &[ENTER_KEY], &a0.label) + 16.0;
                 }
                 if let Some(a1) = item.secondary_action().and_then(|i| item.actions.get(i)) {
-                    hint_ltr(&painter, &p, x, cy, &["Ctrl", "↵"], &a1.label);
+                    hint_ltr(&painter, &p, x, cy, &[PRIMARY_KEY, ENTER_KEY], &a1.label);
                 }
             }
-            let left = keycaps_rtl(&painter, &p, pos2(panel.right() - 14.0, cy), &["Ctrl", "K"]);
+            let left = keycaps_rtl(&painter, &p, pos2(panel.right() - 14.0, cy), &[PRIMARY_KEY, "K"]);
             let g = painter.layout_no_wrap("Actions".to_owned(), FontId::proportional(12.0), p.text_muted);
             painter.galley(pos2(left - 6.0 - g.size().x, cy - g.size().y / 2.0), g, p.text_muted);
         }
@@ -1778,9 +2165,9 @@ impl SauronApp {
             let g = painter.layout_no_wrap(a.label.clone(), FontId::proportional(14.0), col);
             painter.galley(pos2(row.left() + 12.0, row.center().y - g.size().y / 2.0), g, col);
             let keys: &[&str] = if i == 0 {
-                &["↵"]
+                &[ENTER_KEY]
             } else if Some(i) == item.secondary_action() {
-                &["Ctrl", "↵"]
+                &[PRIMARY_KEY, ENTER_KEY]
             } else {
                 &[]
             };
@@ -1885,8 +2272,15 @@ impl SauronApp {
         if changes.quicklinks {
             self.rebuild_catalog();
         }
-        if changes.features || changes.ai_key_changed {
+        self.unapplied |= changes.typed;
+        if changes.features {
+            self.unapplied = false;
             self.apply_features();
+        } else if !changes.typing {
+            self.apply_typed();
+        }
+        if let Some((provider, key)) = changes.ai_key.clone() {
+            self.change_ai_key(provider, key);
         }
         if changes.ai_test {
             self.test_ai_connection();
@@ -1934,7 +2328,7 @@ impl eframe::App for SauronApp {
                     self.rebuild_catalog();
                     // A `sauron://run/app:…` that arrived before apps were indexed.
                     if let Some(id) = self.deferred_run.take() {
-                        self.run_by_id(&id);
+                        self.run_unattended(&id);
                     }
                 }
                 IndexMsg::Icon { app_id, image } => {
@@ -1978,7 +2372,7 @@ impl eframe::App for SauronApp {
             self.finish_hide(false);
         }
         if let Some(w) = &self.win {
-            if self.cfg.show_in_taskbar {
+            if self.cfg.show_in_taskbar && platform::window::PARKS_IN_TASKBAR {
                 // The taskbar button, Alt+Tab or Win+D changed our state directly.
                 let iconic = w.is_iconic();
                 if !self.visible && !iconic && w.is_shown() {
@@ -2007,6 +2401,8 @@ impl eframe::App for SauronApp {
         let now = self.eye.now();
         let screen = ui.max_rect();
         let center = pos2(screen.center().x, screen.top() + EYE_Y);
+        #[cfg(target_os = "macos")]
+        self.handle_close_keys(&ctx);
         let interactive = self.hide_at.is_none();
 
         if self.mode == Mode::Settings {
@@ -2109,6 +2505,7 @@ impl eframe::App for SauronApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        log::info!("quitting");
         self.save_frecency();
         self.flush_config();
         // Gamma tint, hardware brightness and mouse profile go back to what they were.
@@ -2152,14 +2549,14 @@ impl SauronApp {
         log::info!("deeplink received");
         match platform::deeplink::parse(url) {
             Some(Deeplink::Open) | None => {
-                if !self.visible || self.hide_at.is_some() {
+                if !self.is_open() {
                     self.show(Mode::Launcher);
                 }
             }
             Some(Deeplink::Search(q)) => {
-                if self.visible && self.hide_at.is_none() {
-                    self.views.clear();
-                    self.mode = Mode::Launcher;
+                if self.is_open() {
+                    self.drop_views();
+                    self.open_launcher();
                     self.query = q;
                     self.cursor_to_end = true;
                 } else {
@@ -2171,7 +2568,7 @@ impl SauronApp {
                 if let Some(tab) = tab {
                     self.settings.tab = crate::settings::Tab::from_name(&tab);
                 }
-                if self.visible && self.hide_at.is_none() {
+                if self.is_open() {
                     self.enter_settings();
                 } else {
                     self.show(Mode::Settings);
@@ -2179,7 +2576,7 @@ impl SauronApp {
             }
             Some(Deeplink::Run(id)) => {
                 if self.catalog.iter().any(|i| i.id == id) {
-                    self.run_by_id(&id);
+                    self.run_unattended(&id);
                 } else if self.apps.is_empty() {
                     self.deferred_run = Some(id);
                 } else {
@@ -2190,11 +2587,31 @@ impl SauronApp {
         }
     }
 
+    /// [`Self::run_by_id`] for links and automations, see [`Origin`].
+    fn run_unattended(&mut self, id: &str) {
+        let before = std::mem::replace(&mut self.unattended, true);
+        self.run_by_id(id);
+        self.unattended = before;
+    }
+
+    /// The part of the Eye an action takes place in. Others work, or open it, by themselves.
+    fn stage_of(&self, action: &Action) -> Option<Mode> {
+        match action {
+            Action::OpenView(_) | Action::PromptAlias(_) | Action::PromptHotkey(_) | Action::AskAi(_) | Action::SetQuery(_) => Some(Mode::Launcher),
+            Action::RunScript(id) => {
+                let script = self.scripts.iter().find(|c| c.id == *id)?;
+                (!script.arguments.is_empty() || script.effective_mode() == OutputMode::FullOutput).then_some(Mode::Launcher)
+            }
+            Action::OpenSettingsTab(_) | Action::Sauron(SauronCmd::Settings) => Some(Mode::Settings),
+            _ => None,
+        }
+    }
+
     /// Runs a root item's primary action. Items needing confirmation open the Eye instead.
     fn run_by_id(&mut self, id: &str) {
         let Some(item) = self.catalog.iter().find(|i| i.id == id).cloned() else { return };
         // From a hotkey or deeplink the Eye is closed: the target window is the one in front now.
-        if !self.visible
+        if !self.is_open()
             && let Some(fg) = platform::window::foreground_hwnd()
             && self.win.as_ref().and_then(|w| w.hwnd()) != Some(fg)
         {
@@ -2204,6 +2621,12 @@ impl SauronApp {
             self.pending_query = Some(item.title.clone());
             self.show(Mode::Launcher);
             return;
+        }
+        // First of all, because opening the Eye clears the results.
+        match item.actions.first().and_then(|a| self.stage_of(&a.action)) {
+            Some(Mode::Launcher) => self.open_launcher(),
+            Some(Mode::Settings) if !self.is_open() => self.show(Mode::Settings),
+            _ => {}
         }
         self.results = vec![item];
         self.results_key = Some(self.query.clone());
@@ -2215,6 +2638,7 @@ impl SauronApp {
     // ── pushed views ─────────────────────────────────────────────────────
 
     fn push_view(&mut self, view: Box<dyn View>) {
+        log::debug!("open view {:?}", view.title());
         if view.captures_keys() {
             self.hotkeys.suspend();
         }
@@ -2222,6 +2646,15 @@ impl SauronApp {
         self.query.clear();
         self.action_panel = None;
         self.cursor_to_end = true;
+    }
+
+    /// Closes all views.
+    fn drop_views(&mut self) {
+        let recording = self.views.iter().any(|(v, _)| v.captures_keys());
+        self.views.clear();
+        if recording {
+            self.apply_shortcuts(); // see push_view
+        }
     }
 
     fn pop_view(&mut self) {
@@ -2249,7 +2682,12 @@ impl SauronApp {
                 Ok(Box::new(views::windows::WindowsView::new(own, self.cfg.windows.gap, self.cfg.windows.cycle_halves, self.palette)))
             }
             ViewKind::SearchFiles => match &self.files {
-                Some(f) => Ok(Box::new(views::files::FilesView::new(f.clone(), &self.ctx, self.palette))),
+                Some(f) => {
+                    let view = views::files::FilesView::new(f.clone(), &self.ctx, self.palette);
+                    #[cfg(target_os = "macos")]
+                    let view = view.guarded_decided(self.cfg.files.protected_folders.is_some());
+                    Ok(Box::new(view))
+                }
                 None => Err("File search is off. Turn it on in Settings → Features.".into()),
             },
             ViewKind::Performance => Ok(Box::new(views::performance::PerformanceView::new(self.stats.clone(), self.palette))),
@@ -2264,19 +2702,8 @@ impl SauronApp {
 
     fn handle_view_keys(&mut self, ctx: &egui::Context) {
         if self.views.last().is_some_and(|(v, _)| v.captures_keys()) {
-            let mut captured: Option<(Key, Modifiers)> = None;
-            ctx.input_mut(|i| {
-                i.events.retain(|e| match e {
-                    Event::Key { key, pressed: true, modifiers, .. } if captured.is_none() => {
-                        captured = Some((*key, *modifiers));
-                        false
-                    }
-                    Event::Key { .. } | Event::Text(_) => false,
-                    _ => true,
-                });
-            });
-            let Some((key, mods)) = captured else { return };
-            let bare = !(mods.ctrl || mods.alt || mods.shift);
+            let Some((key, mods)) = ctx.input_mut(take_key_press) else { return };
+            let bare = !wording::has_modifier(mods);
             if key == Key::Escape && bare {
                 self.pop_view();
                 return;
@@ -2295,7 +2722,7 @@ impl SauronApp {
         let empty_query = self.query.is_empty();
         let (ctrl_enter, enter, esc, down, up, ctrl_n, ctrl_p, pgdn, pgup, ctrl_k, ctrl_comma, back) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::CTRL, Key::Enter),
+                i.consume_key(PRIMARY, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Escape),
                 i.consume_key(Modifiers::NONE, Key::ArrowDown),
@@ -2304,8 +2731,8 @@ impl SauronApp {
                 i.consume_key(Modifiers::CTRL, Key::P),
                 i.consume_key(Modifiers::NONE, Key::PageDown),
                 i.consume_key(Modifiers::NONE, Key::PageUp),
-                i.consume_key(Modifiers::CTRL, Key::K),
-                i.consume_key(Modifiers::CTRL, Key::Comma),
+                i.consume_key(PRIMARY, Key::K),
+                i.consume_key(PRIMARY, Key::Comma),
                 empty_query && i.consume_key(Modifiers::NONE, Key::Backspace),
             )
         });
@@ -2381,6 +2808,9 @@ impl SauronApp {
                 self.close_at = Some(self.eye.now() + 0.55);
             }
             Outcome::Push(v) => self.push_view(v),
+            Outcome::Job(job) => self.run_job(job),
+            #[cfg(target_os = "macos")]
+            Outcome::NotAllowed(why) => self.ask_for_accessibility(why, false),
             Outcome::SetQuery(q) => {
                 self.query = q;
                 self.cursor_to_end = true;
@@ -2434,20 +2864,39 @@ impl SauronApp {
                         self.run_kill_plan(plan);
                         return;
                     }
-                    views::AppCmd::GamingWhitelist { exe, keep } => {
+                    views::AppCmd::AlwaysKeep(exe) => {
                         let list = &mut self.cfg.gaming.whitelist;
-                        if keep {
-                            if !list.iter().any(|w| w.eq_ignore_ascii_case(&exe)) {
-                                list.push(exe.clone());
-                            }
-                        } else {
-                            list.retain(|w| !w.eq_ignore_ascii_case(&exe));
+                        if !list.iter().any(|w| w.eq_ignore_ascii_case(&exe)) {
+                            list.push(exe.clone());
                         }
                         self.mark_dirty();
                         self.rebuild_catalog();
-                        let msg = if keep { format!("{exe} is always kept now") } else { format!("{exe} removed from the whitelist") };
-                        self.toast(msg, self.palette.ok, 2.0);
+                        self.toast(format!("{exe} is always kept now"), self.palette.ok, 2.0);
                         return; // the preview stays open, already re-planned
+                    }
+                    views::AppCmd::StopKeeping { exe, entries } => {
+                        self.cfg.gaming.whitelist.retain(|w| !entries.contains(w));
+                        self.mark_dirty();
+                        self.rebuild_catalog();
+                        self.toast(format!("{exe} removed from the whitelist"), self.palette.ok, 2.0);
+                        return;
+                    }
+                    views::AppCmd::EditWhitelist { exe, entry } => {
+                        self.settings.tab = crate::settings::Tab::from_name("gaming");
+                        self.enter_settings();
+                        self.toast(format!("“{entry}” keeps more than {exe}, so change it here"), self.palette.warn, 6.0);
+                        return;
+                    }
+                    #[cfg(target_os = "macos")]
+                    views::AppCmd::ProtectedFolders(search) => {
+                        self.cfg.files.protected_folders = Some(search);
+                        self.mark_dirty();
+                        if let Some(f) = &self.files {
+                            f.set_config(files_config(&self.cfg));
+                        }
+                        let msg = if search { "Searching them now; macOS asks first" } else { "Left out. Change it in Settings → Features" };
+                        self.toast(msg, self.palette.ok, 3.0);
+                        return; // the search stays open
                     }
                     views::AppCmd::SetItemHotkey { item, title, keys } => {
                         match &keys {
@@ -2470,7 +2919,7 @@ impl SauronApp {
                                 self.apply_shortcuts();
                                 self.toast(format!("Couldn't use that shortcut: {err}"), self.palette.warn, 3.5);
                             }
-                            (Some(k), None) => self.toast(format!("{k} now runs it from anywhere"), self.palette.ok, 2.0),
+                            (Some(k), None) => self.toast(format!("{} now runs it from anywhere", spelled(&k)), self.palette.ok, 2.0),
                             (None, _) => self.toast("Hotkey removed", self.palette.ok, 1.4),
                         }
                         self.rebuild_catalog();
@@ -2512,7 +2961,8 @@ impl SauronApp {
             pos2(center.x - VIEW_W / 2.0, bar.bottom() + PANEL_GAP),
             pos2(center.x + VIEW_W / 2.0, screen.top() + WIN_H - 10.0),
         );
-        let page = ((max_panel.height() - views::FOOTER_H - 10.0) / views::ROW_H).floor().max(1.0) as usize;
+        let notice_h = self.views.last().map_or(0.0, |(v, _)| views::notice_height(ui, &p, v.as_ref(), max_panel.width()));
+        let page = ((max_panel.height() - views::FOOTER_H - notice_h - 10.0) / views::ROW_H).floor().max(1.0) as usize;
         let ctx = self.ctx.clone();
         let query_now = self.query.clone();
         let vctx = ViewCtx { egui: &ctx, prev_foreground: self.prev_foreground, query: &query_now };
@@ -2546,13 +2996,18 @@ impl SauronApp {
                     prev = r.section.as_ref();
                 }
                 let rows_h = n.clamp(2, page) as f32 * views::ROW_H + headers as f32 * 22.0;
-                let h = (rows_h + 10.0 + views::FOOTER_H).min(max_panel.height());
+                let h = (rows_h + 10.0 + views::FOOTER_H + notice_h).min(max_panel.height());
                 Rect::from_min_size(max_panel.min, vec2(max_panel.width(), h))
             };
             views::draw(ui, &p, view.as_mut(), &vctx, st, panel, page, interactive, pointer_moved)
         };
         if let Some((index, action)) = events.run {
             self.run_view_action(index, action);
+        }
+        if let Some(button) = events.notice
+            && let Some(outcome) = self.views.last_mut().map(|(v, _)| v.notice_clicked(button))
+        {
+            self.apply_outcome(outcome);
         }
         let mut keep = events.kept_rects;
         keep.push(bar);
@@ -2581,7 +3036,7 @@ impl SauronApp {
 
     /// Hide on outside click or focus loss (unless pinned for development).
     fn check_dismiss(&mut self, ui: &egui::Ui, keep: &[Rect]) {
-        if self.hide_at.is_some() || self.pin {
+        if self.hide_at.is_some() || self.pin || self.reading_selection {
             return;
         }
         let outside = ui.input(|i| {
@@ -2623,9 +3078,8 @@ impl SauronApp {
     }
 
     fn apply_taskbar(&mut self) {
-        use winit::platform::windows::WindowExtWindows;
         if let Some(w) = &self.winit_window {
-            w.set_skip_taskbar(!self.cfg.show_in_taskbar);
+            platform::window::set_in_taskbar(w, self.cfg.show_in_taskbar);
         }
         // Re-park the hidden window in the form that matches the new mode.
         if !self.visible
@@ -2637,6 +3091,25 @@ impl SauronApp {
             t.sync(self.cfg.launch_at_login, self.cfg.show_in_taskbar);
         }
     }
+}
+
+/// Takes all keyboard input, for recording a shortcut, and returns the first key pressed.
+fn take_key_press(i: &mut egui::InputState) -> Option<(Key, Modifiers)> {
+    let mut pressed = None;
+    i.events.retain(|e| match e {
+        Event::Key { key, physical_key, pressed: down, modifiers, .. } => {
+            if *down && pressed.is_none() {
+                // macOS registers shortcuts by the place of the key, whatever the layout has there.
+                let place = per_os!(win: None, mac: *physical_key);
+                let _ = physical_key;
+                pressed = Some((place.unwrap_or(*key), *modifiers));
+            }
+            false
+        }
+        Event::Text(_) | Event::Ime(_) => false,
+        _ => true,
+    });
+    pressed
 }
 
 fn expander_config(cfg: &Config) -> ExpanderConfig {
@@ -2662,6 +3135,10 @@ fn files_config(cfg: &Config) -> FileIndexConfig {
     c.extra_ignores = cfg.files.extra_ignores.clone();
     c.include_hidden = cfg.files.include_hidden;
     c.respect_ignore_files = cfg.files.respect_ignore_files;
+    #[cfg(target_os = "macos")]
+    {
+        c.protected_folders = cfg.files.protected_folders == Some(true);
+    }
     c
 }
 
@@ -2676,7 +3153,7 @@ fn file_item(hit: &sauron_files::FileHit) -> Item {
     let mut item = Item::new(format!("file:{path}"), hit.name.clone(), Kind::File, Icon::Glyph(glyph, if hit.is_dir { Tone::Ember } else { Tone::Steel }))
         .subtitle(hit.parent_display.clone())
         .action(crate::search::ActionEntry::new("Open", Action::Open(path.clone())))
-        .action(crate::search::ActionEntry::new("Show in Explorer", Action::Reveal(path.clone())))
+        .action(crate::search::ActionEntry::new(wording::REVEAL, Action::Reveal(path.clone())))
         .action(crate::search::ActionEntry::new("Copy Path", Action::Copy(path)));
     item.highlights = hit.highlights.clone();
     item
@@ -2699,12 +3176,15 @@ fn spawn_clipboard(cfg: &Config, demo: bool) -> Option<ClipboardHistory> {
         let h = ClipboardHistory::spawn_detached(clipboard_config(cfg)).map_err(|e| log::error!("clipboard history: {e}")).ok()?;
         if h.entries().is_empty() {
             for (text, app) in [
-                ("fn main() {\n    println!(\"One does not simply walk into Mordor\");\n}", "Code.exe"),
-                ("#2c3e50", "Figma.exe"),
-                ("https://github.com/emilk/egui", "firefox.exe"),
-                ("Meeting moved to 15:30, same room. Bring the roadmap printouts.", "slack.exe"),
-                ("C:\\Users\\frodo\\Documents\\there-and-back-again.md", "explorer.exe"),
-                ("The Eye is watching.", "notepad.exe"),
+                ("fn main() {\n    println!(\"One does not simply walk into Mordor\");\n}", per_os!(win: "Code.exe", mac: "Visual Studio Code")),
+                ("#2c3e50", per_os!(win: "Figma.exe", mac: "Figma")),
+                ("https://github.com/emilk/egui", per_os!(win: "firefox.exe", mac: "Firefox")),
+                ("Meeting moved to 15:30, same room. Bring the roadmap printouts.", per_os!(win: "slack.exe", mac: "Slack")),
+                (
+                    per_os!(win: "C:\\Users\\frodo\\Documents\\there-and-back-again.md", mac: "/Users/frodo/Documents/there-and-back-again.md"),
+                    per_os!(win: "explorer.exe", mac: "Finder"),
+                ),
+                ("The Eye is watching.", per_os!(win: "notepad.exe", mac: "TextEdit")),
             ] {
                 h.add_text(text, Some(app));
                 std::thread::sleep(Duration::from_millis(15)); // keep the "copied at" order stable
@@ -2771,8 +3251,7 @@ pub(crate) fn title_job(
     subtitle_col: Color32,
     max_w: f32,
 ) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap = TextWrapping::truncate_at_width(max_w);
+    let mut job = LayoutJob { wrap: TextWrapping::truncate_at_width(max_w), ..Default::default() };
     let mut run = String::new();
     let mut run_hl = false;
     let flush = |job: &mut LayoutJob, run: &mut String, hl: bool| {

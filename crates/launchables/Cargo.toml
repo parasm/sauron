@@ -2,7 +2,7 @@
 name = "sauron-launchables"
 version = "0.1.0"
 edition = "2024"
-description = "Raycast-compatible Script Commands and installed-game discovery for the Sauron launcher (Windows)."
+description = "Raycast-compatible Script Commands and installed-game discovery for the Sauron launcher (Windows and macOS)."
 license = "MIT"
 publish = false
 
@@ -11,7 +11,7 @@ log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
@@ -24,6 +24,11 @@ features = [
 ]
 
 # Tests only: find (and clean up) grandchild processes started by test scripts.
-[dev-dependencies.windows]
+[target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.62"
 features = ["Win32_System_Diagnostics_ToolHelp"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+# The process list (to find everything a script started) and app bundles.
+sauron-mac = { path = "../mac" }

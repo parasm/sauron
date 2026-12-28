@@ -2,7 +2,7 @@
 name = "sauron"
 version = "0.1.0"
 edition = "2024"
-description = "A keyboard-first launcher for Windows, watched over by the Eye."
+description = "A keyboard-first launcher for Windows and macOS, watched over by the Eye."
 license = "MIT"
 publish = false
 build = "build.rs"
@@ -38,7 +38,7 @@ sauron-gaming = { path = "crates/gaming" }
 sauron-launchables = { path = "crates/launchables" }
 sauron-snippets = { path = "crates/snippets" }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Foundation",
@@ -70,6 +70,50 @@ features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_HiDpi",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sauron-mac = { path = "crates/mac" }
+# Emoji in one colour. Windows has them in Segoe UI Symbol, macOS only as pictures.
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+block2 = "0.6"
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSEvent",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+] }
+objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFBase", "CFDictionary", "CFString", "objc2"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-services",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSArray",
+    "NSDictionary",
+    "NSDistributedNotificationCenter",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSGeometry",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "libc"] }
 
 [profile.release]
 opt-level = 3

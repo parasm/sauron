@@ -63,7 +63,7 @@ pub enum Error {
     Stream(String),
     /// The request was cancelled by the caller.
     Cancelled,
-    /// Windows Credential Manager failure.
+    /// Windows Credential Manager or macOS Keychain failure (including the user saying no).
     Secrets(String),
     /// Chat / command store failure (I/O or corrupt JSON).
     Store(String),

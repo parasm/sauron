@@ -1,0 +1,3 @@
+# Matches the formatting used across the Sauron app sources.
+max_width = 120
+use_small_heuristics = "Max"

@@ -139,7 +139,7 @@ impl View for SnippetsView {
 
     fn empty_text(&self) -> String {
         if self.store.is_empty() {
-            "No snippets yet. Ctrl+K → New Snippet… (or type a keyword like ;sig in any app once you have some).".into()
+            crate::platform::wording::keys("No snippets yet. Ctrl+K → New Snippet… (or type a keyword like ;sig in any app once you have some).")
         } else {
             "No snippets match".into()
         }

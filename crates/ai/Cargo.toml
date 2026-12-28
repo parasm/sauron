@@ -16,3 +16,8 @@ log = "0.4"
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = ["Win32_Foundation", "Win32_Security_Credentials"]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+sauron-mac = { path = "../mac" }
+# Only to look for a Keychain item without decrypting it (src/secrets.rs); sauron-mac has the rest.
+security-framework = { version = "3", default-features = false, features = ["OSX_10_15"] }

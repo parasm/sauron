@@ -1,8 +1,8 @@
 <h1 align="center">Sauron</h1>
 
 <p align="center">
-  <strong>A keyboard-first launcher for Windows, written in Rust, watched over by the Eye.</strong><br>
-  Press <kbd>Alt</kbd>+<kbd>Space</kbd>. The Eye opens in the middle of your screen; the search bar lies across its gaze.
+  <strong>A keyboard-first launcher for Windows and macOS, written in Rust, watched over by the Eye.</strong><br>
+  Press <kbd>Alt</kbd>+<kbd>Space</kbd> (<kbd>⌥</kbd> <kbd>Space</kbd> on a Mac). The Eye opens in the middle of your screen; the search bar lies across its gaze.
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 - [Files, windows, desktops and games](#files-windows-desktops-and-games)
 - [AI, with your own key](#ai-with-your-own-key)
 - [Automations](#automations) · [Gaming](#gaming) · [Performance](#performance)
-- [Make it yours](#make-it-yours) · [Keys](#keys) · [Install](#install)
+- [Make it yours](#make-it-yours) · [Keys](#keys) · [On a Mac](#on-a-mac) · [Install](#install)
 - [Privacy and safety](#privacy-and-safety) · [Develop](#develop) · [Docs](#docs)
 
 ## At a glance
@@ -233,9 +233,43 @@ Settings; `automations.json`, `frecency.json`, snippets and the clipboard store 
 | In the Eye | <kbd>↑</kbd> on an empty bar | Previous searches |
 | In the Eye | <kbd>Esc</kbd> | Back / close |
 
-All global shortcuts can be changed in Settings → Shortcuts.
+All global shortcuts can be changed in Settings → Shortcuts. On a Mac, use <kbd>⌘</kbd> for <kbd>Ctrl</kbd> inside the
+Eye and <kbd>⌥</kbd> for <kbd>Alt</kbd>; the global shortcuts keep <kbd>⌃</kbd>. Two differ: play-pause is
+<kbd>⌃</kbd><kbd>⌥</kbd><kbd>P</kbd>, because macOS switches keyboard layouts with <kbd>⌃</kbd><kbd>⌥</kbd><kbd>Space</kbd>, and
+<kbd>⌘</kbd><kbd>Q</kbd> or <kbd>⌘</kbd><kbd>W</kbd> close the Eye but leave Sauron running (quit it from the menu bar).
+
+## On a Mac
+
+The rest of this page describes Sauron on Windows. On macOS it is the same app with the same features, built on
+macOS's own services. What is different:
+
+| | On macOS |
+|---|---|
+| **Where it lives** | In the menu bar. Settings → General → Show Sauron in the Dock puts it there and in the <kbd>⌘</kbd><kbd>Tab</kbd> switcher too. |
+| **Data** | `~/Library/Application Support/Sauron` instead of `%APPDATA%\Sauron`. API keys and the clipboard history's key are in your Keychain. |
+| **App names** | Where Windows wants `steam.exe`, write `Steam` (or a bundle identifier such as `com.valvesoftware.steam`). |
+| **Now Playing** | Shows Spotify and Music; the buttons and shortcuts work with other players too once Accessibility is allowed. For Spotify you see its icon instead of the cover, which would have to come from the internet. |
+| **Scripts** | `.sh`, `.py`, `.js`, `.rb`, `.swift`, `.applescript`, and files without an extension that start with `#!`. |
+| **Desktops** | Next and Previous Desktop. macOS has no way for apps to add or remove one. |
+| **Games** | Steam and Epic. Games on external or network disks are only listed if you turn that on in Settings → Gaming, since macOS asks before an app may look there. |
+| **Close Background Apps** | Only ever *asks* apps to quit. Apps that come with macOS, menu bar apps, terminals and what runs in them are left alone. |
+| **Brightness** | The built-in display and Apple's own. Night Mode works on every screen. |
+
+### Permissions
+
+Sauron asks for nothing when it starts. macOS asks when you use something that needs a permission, and
+Settings → General shows where you stand.
+
+| Permission | What needs it |
+|---|---|
+| Accessibility | Pasting into the app you came from, snippet keywords, AI commands on selected text, window layouts, closing and minimizing windows, play and skip keys for players other than Spotify and Music |
+| Files & Folders | Searching Desktop, Documents, Downloads and iCloud Drive. Search Files offers to include them |
+| Automation | The track in Spotify or Music, Empty Trash, Restart, Shut Down, Log Out, Toggle Dark Mode |
+| Screen Recording | Not needed. With it, Switch Windows also shows the titles of windows on other desktops |
 
 ## Install
+
+### Windows
 
 Windows 10 21H2+ / 11, x64. No admin rights needed, no runtime to install: Sauron is a single ~14 MB exe.
 
@@ -259,11 +293,31 @@ While running, Sauron sits in the **taskbar** (click its button, Alt+Tab to it, 
 and in the **tray**. "Launch at login" and "Show in taskbar" can be toggled from the tray menu or Settings → General.
 Only one Sauron runs at a time; summoning a second one just opens the first.
 
+### macOS
+
+macOS 13 or later. Build it on the Mac you want to use it on (needs Rust stable and Xcode's command line tools,
+`xcode-select --install`):
+
+```sh
+scripts/install.sh               # build, install to /Applications, start in the menu bar
+scripts/install.sh --uninstall   # remove (settings are kept)
+scripts/package.sh               # only build dist/Sauron.app and a zip of it
+```
+
+Turn on "Launch Sauron at login" in Settings → General or the menu bar menu.
+
+If <kbd>⌥</kbd> <kbd>Space</kbd> is taken by another launcher (it is Alfred's default too), change it in one of the two.
+
+**Updating.** Without a code signing certificate the app is signed *ad hoc*, and macOS takes every new build for a
+different app: allow Accessibility again after an update, and choose Always Allow when macOS asks about Sauron's
+Keychain items. With a certificate in your Keychain (a free one from Xcode, or a self-signed one for code signing)
+that happens only once: `SAURON_SIGN_IDENTITY="name of the certificate" scripts/install.sh`.
+
 ## Privacy and safety
 
 - Nothing leaves your machine except the AI requests you send, which go directly to the provider you chose with your own key.
 - No accounts, no telemetry, no update checks, no background network traffic.
-- Clipboard history is encrypted at rest; API keys live in Windows Credential Manager; password managers are excluded from the history.
+- Clipboard history is encrypted at rest; API keys live in Windows Credential Manager or your Mac's Keychain; password managers are excluded from the history.
 - File search indexes names, never contents, and never opens files.
 - The gaming tools never close Windows components, drivers, elevated processes, the app in front, or Sauron; gamma, brightness and mouse changes are undone when Sauron quits.
 
@@ -277,8 +331,11 @@ cargo test --manifest-path crates\gaming\Cargo.toml
 ```
 
 Quit the installed copy first (tray → Quit) if you want to test hotkeys with a dev build; only one Sauron runs at a time.
-Point `$env:APPDATA` at a scratch folder to run a dev build beside the installed copy (the single-instance lock and all
-data are per data folder).
+Point `$env:APPDATA` (on macOS `SAURON_DATA_DIR`) at a scratch folder to run a dev build beside the installed copy (the
+single-instance lock and all data are per data folder).
+
+**Two systems, one codebase.** `docs/MACOS.md` explains how the macOS half is built. From a Mac, `scripts/check-windows.sh`
+type-checks the Windows build, so that work on one side can't quietly break the other.
 
 **Dev flags**: `--query <text>`, `--settings`, `--tab <name>`, `--preset <name>`,
 `--view <ai|clipboard|snippets|windows|files|performance|closeapps>`, `--ask <question>`, `--run "<command title>"`,
@@ -289,17 +346,19 @@ page are `--demo --snapshot` renders: the app only ever captures its own frame, 
 `--write-icon assets\sauron.ico` regenerates the icon that `build.rs` embeds in the exe along with the version block.
 
 **Layout**: the app lives in `src/` (`app.rs` launcher state and drawing, `eye.rs` the Eye, `views/` pushed views,
-`providers/` result sources, `platform/` Win32 glue, `automation/` the workflow engine, `settings.rs`, `theme.rs`).
+`providers/` result sources, `platform/` the glue to Windows and macOS, `automation/` the workflow engine, `settings.rs`, `theme.rs`).
 Each big feature is a standalone crate under `crates/` with its own tests and README describing its API:
 `ai`, `clipboard`, `desktop` (windows, layouts, virtual desktops), `files`, `gaming`, `launchables` (scripts and game
-libraries), `snippets`.
+libraries), `snippets`. What they share on macOS is in `crates/mac`.
 
 **Stack**: [eframe/egui](https://github.com/emilk/egui) (glow), [windows-rs](https://github.com/microsoft/windows-rs),
+[objc2](https://github.com/madsmtm/objc2) on macOS,
 global-hotkey, tray-icon, nucleo-matcher (fuzzy search), fend-core (calculator), arboard, serde / toml.
 
 ## Docs
 
 - `docs/DESIGN.md`: the palette (#2c3e50 Eye), layout, motion and Eye artwork spec.
 - `docs/ROADMAP.md`: architecture, milestones and what's still open.
+- `docs/MACOS.md`: how the macOS version is built, its conventions, and what it can't do.
 - `docs/research/raycast-research.md` and `docs/research/alfred-and-apple-automation.md`: the research behind the
   feature set, written to be readable by people and LLMs alike.

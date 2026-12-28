@@ -235,6 +235,8 @@ impl Inner {
 
     /// Starts every due script, then collects results as they finish.
     fn run_batch(&self, commands: Vec<ScriptCommand>) {
+        // Scripts that run by themselves should find the user's tools from the first time on.
+        crate::os::settle_path();
         let mut handles: Vec<(ScriptCommand, RunHandle, Duration)> = Vec::new();
         for command in commands {
             let interval = command.refresh_time.unwrap_or(MIN_REFRESH_TIME).max(self.options.min_interval);

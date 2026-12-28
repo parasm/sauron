@@ -2,7 +2,7 @@
 name = "sauron-gaming"
 version = "0.1.0"
 edition = "2024"
-description = "Gaming-friendly system controls for Sauron: mouse profile, background-process cleanup, brightness and night tint (Windows 10 21H2+/11)."
+description = "Gaming-friendly system controls for Sauron: mouse profile, background-process cleanup, brightness and night tint (Windows 10 21H2+/11, macOS 13+)."
 license = "MIT"
 publish = false
 
@@ -14,7 +14,7 @@ serde = ["dep:serde"]
 log = "0.4"
 serde = { version = "1", features = ["derive"], optional = true }
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Devices_Display",
@@ -36,3 +36,54 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = { version = "0.6", features = ["std"] }
+sauron-mac = { path = "../mac" }
+
+# Opening the Night Shift settings.
+[target.'cfg(target_os = "macos")'.dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = ["std", "NSWorkspace"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "NSString", "NSURL"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "CFArray", "CFBase", "CFNumber", "CFPreferences", "CFString"]
+
+# Displays and gamma tables.
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = ["std", "CGDirectDisplay", "CGDisplayConfiguration", "CGError", "libc"]
+
+# The tracking speed (IOHIDEventSystemClient).
+[target.'cfg(target_os = "macos")'.dependencies.objc2-io-kit]
+version = "0.3"
+default-features = false
+features = ["std", "hidsystem"]
+
+# The app of our own that the tests start and close, and its window.
+[target.'cfg(target_os = "macos")'.dev-dependencies.objc2-app-kit]
+version = "0.3"
+default-features = false
+features = [
+    "NSApplication",
+    "NSGraphics",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSWindow",
+    "objc2-core-foundation",
+]
+
+[target.'cfg(target_os = "macos")'.dev-dependencies.objc2-core-graphics]
+version = "0.3"
+default-features = false
+features = ["CGDirectDisplay", "CGWindowLevel"]

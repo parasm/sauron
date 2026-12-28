@@ -1,10 +1,11 @@
-//! On-disk layout in `data_dir`, everything DPAPI-encrypted:
+//! On-disk layout in `data_dir`, everything encrypted by a [`Vault`]:
 //!
 //! - `history.idx`: the index (JSON list of records, newest first);
 //! - `blobs/<id>.dat`: full text + HTML/RTF for long or rich text entries;
 //! - `blobs/<id>.png` / `blobs/<id>.thm`: image and thumbnail (PNG).
 //!
-//! Every file is `MAGIC || CryptProtectData(plain)`, written to `<name>.tmp` and renamed over.
+//! Every file is written to `<name>.tmp` and renamed over. A store whose index can't be read is moved
+//! aside, never overwritten; see [`Disk::quarantine`].
 
 use std::collections::HashSet;
 use std::fs;
@@ -13,15 +14,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::Error;
 use crate::store::Record;
-use crate::{Error, dpapi};
+use crate::vault::Vault;
 
 const INDEX_VERSION: u32 = 1;
-const FILE_MAGIC: &[u8; 4] = b"SCH1";
 const PAYLOAD_MAGIC: &[u8; 4] = b"SCP1";
 const INDEX_FILE: &str = "history.idx";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum BlobKind {
     Payload,
     Image,
@@ -29,6 +30,8 @@ pub(crate) enum BlobKind {
 }
 
 impl BlobKind {
+    pub const ALL: [BlobKind; 3] = [BlobKind::Payload, BlobKind::Image, BlobKind::Thumb];
+
     fn ext(self) -> &'static str {
         match self {
             BlobKind::Payload => "dat",
@@ -55,21 +58,31 @@ pub(crate) struct IndexIn {
 pub(crate) struct Disk {
     dir: PathBuf,
     blobs: PathBuf,
+    vault: Box<dyn Vault>,
 }
 
 impl Disk {
-    pub fn new(dir: &Path) -> std::io::Result<Self> {
+    pub fn new(dir: &Path, vault: Box<dyn Vault>) -> std::io::Result<Self> {
         let blobs = dir.join("blobs");
         fs::create_dir_all(&blobs)?;
-        Ok(Self { dir: dir.to_path_buf(), blobs })
+        Ok(Self { dir: dir.to_path_buf(), blobs, vault })
+    }
+
+    /// Whether `dir` holds a history. Needs no key.
+    pub fn has_index(dir: &Path) -> bool {
+        dir.join(INDEX_FILE).exists()
     }
 
     fn index_path(&self) -> PathBuf {
         self.dir.join(INDEX_FILE)
     }
 
+    fn blob_name(id: u64, kind: BlobKind) -> String {
+        format!("{id}.{}", kind.ext())
+    }
+
     fn blob_path(&self, id: u64, kind: BlobKind) -> PathBuf {
-        self.blobs.join(format!("{id}.{}", kind.ext()))
+        self.blobs.join(Self::blob_name(id, kind))
     }
 
     /// Serialises the index (cheap; call under the state lock, then write outside it).
@@ -79,7 +92,7 @@ impl Disk {
     }
 
     pub fn write_index(&self, json: &[u8]) -> Result<(), Error> {
-        atomic_write(&self.index_path(), &seal(json)?)?;
+        atomic_write(&self.index_path(), &self.vault.seal(INDEX_FILE, json)?)?;
         Ok(())
     }
 
@@ -90,7 +103,7 @@ impl Disk {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
-        let plain = unseal(&bytes)?;
+        let plain = self.vault.unseal(INDEX_FILE, &bytes)?;
         let index: IndexIn = serde_json::from_slice(&plain).map_err(|_| Error::Corrupt("index is not valid JSON"))?;
         if index.version != INDEX_VERSION {
             return Err(Error::Corrupt("unsupported index version"));
@@ -98,26 +111,33 @@ impl Disk {
         Ok(Some(index))
     }
 
-    /// Moves an unreadable index aside (never deletes it) so a fresh one can be started.
-    pub fn quarantine_index(&self) {
+    /// Moves a store whose index can't be read aside, so that a fresh one can be started. When this
+    /// fails, the old one must not be written over.
+    ///
+    /// The blobs move along, since [`cleanup`](Self::cleanup) deletes what the new index doesn't
+    /// list, and the old one may still be good for another key or a newer Sauron. They go first: if
+    /// the index can't follow, the next start finds it and tries again. On Windows only the index is
+    /// kept, as ever.
+    pub fn quarantine(&self) -> std::io::Result<()> {
         let ms = crate::store::to_ms(std::time::SystemTime::now());
-        let to = self.dir.join(format!("{INDEX_FILE}.bad-{ms}"));
-        if let Err(e) = fs::rename(self.index_path(), &to) {
-            log::warn!("clipboard: could not move unreadable index aside: {e}");
+        if !cfg!(windows) {
+            fs::rename(&self.blobs, self.dir.join(format!("blobs.bad-{ms}")))?;
+            fs::create_dir_all(&self.blobs)?;
         }
+        fs::rename(self.index_path(), self.dir.join(format!("{INDEX_FILE}.bad-{ms}")))
     }
 
     pub fn write_blob(&self, id: u64, kind: BlobKind, plain: &[u8]) -> Result<(), Error> {
-        atomic_write(&self.blob_path(id, kind), &seal(plain)?)?;
+        atomic_write(&self.blob_path(id, kind), &self.vault.seal(&Self::blob_name(id, kind), plain)?)?;
         Ok(())
     }
 
     pub fn read_blob(&self, id: u64, kind: BlobKind) -> Result<Vec<u8>, Error> {
-        unseal(&fs::read(self.blob_path(id, kind))?)
+        self.vault.unseal(&Self::blob_name(id, kind), &fs::read(self.blob_path(id, kind))?)
     }
 
     pub fn delete_blobs(&self, id: u64) {
-        for kind in [BlobKind::Payload, BlobKind::Image, BlobKind::Thumb] {
+        for kind in BlobKind::ALL {
             match fs::remove_file(self.blob_path(id, kind)) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -142,30 +162,17 @@ impl Disk {
     }
 }
 
-fn seal(plain: &[u8]) -> Result<Vec<u8>, Error> {
-    let cipher = dpapi::protect(plain)?;
-    let mut out = Vec::with_capacity(FILE_MAGIC.len() + cipher.len());
-    out.extend_from_slice(FILE_MAGIC);
-    out.extend_from_slice(&cipher);
-    Ok(out)
-}
-
-fn unseal(bytes: &[u8]) -> Result<Vec<u8>, Error> {
-    let cipher = bytes.strip_prefix(FILE_MAGIC.as_slice()).ok_or(Error::Corrupt("unknown file format"))?;
-    dpapi::unprotect(cipher).map_err(|_| Error::Corrupt("decryption failed (different user or damaged file)"))
-}
-
 /// Writes `bytes` to `path` via a flushed temp file + rename, so readers never see a partial file.
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     let result = (|| {
-        let mut f = fs::File::create(&tmp)?;
+        let mut f = create_private(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        // std::fs::rename replaces an existing target on Windows (MoveFileExW + REPLACE_EXISTING).
+        // std::fs::rename also replaces an existing target on Windows (MoveFileExW + REPLACE_EXISTING).
         fs::rename(&tmp, path)
     })();
     if result.is_err() {
@@ -174,7 +181,17 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
-/// Full content of a text entry: the text plus optional raw `HTML Format` / `Rich Text Format` bytes.
+/// Creates (or empties) a file only the user can read. On Windows, that is up to the folder.
+fn create_private(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)
+}
+
+/// Full content of a text entry: the text plus optional HTML and RTF, as they were
+/// on the clipboard (on Windows, HTML comes with the header of `HTML Format`).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Payload {
     pub text: String,
@@ -228,6 +245,7 @@ impl Payload {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::os::test_vault;
     use crate::store::tests::text_rec;
 
     /// A unique, empty temp directory removed on drop.
@@ -283,8 +301,9 @@ pub(crate) mod tests {
     #[test]
     fn index_round_trip_is_encrypted() {
         let tmp = TempDir::new("index");
-        let disk = Disk::new(&tmp.0).unwrap();
+        let disk = Disk::new(&tmp.0, test_vault()).unwrap();
         assert!(disk.read_index().unwrap().is_none());
+        assert!(!Disk::has_index(&tmp.0));
         let mut a = text_rec(1, "synthetic-marker-alpha", 10);
         a.pinned = true;
         a.title = Some("Renamed".into());
@@ -293,7 +312,7 @@ pub(crate) mod tests {
         disk.write_index(&json).unwrap();
 
         let raw = fs::read(tmp.0.join(INDEX_FILE)).unwrap();
-        assert!(raw.starts_with(FILE_MAGIC));
+        assert!(Disk::has_index(&tmp.0));
         assert!(!contains(&raw, b"synthetic-marker"));
         assert!(!tmp.0.join("history.idx.tmp").exists());
 
@@ -305,19 +324,27 @@ pub(crate) mod tests {
     #[test]
     fn corrupt_index_is_an_error_and_can_be_quarantined() {
         let tmp = TempDir::new("corrupt");
-        let disk = Disk::new(&tmp.0).unwrap();
+        let disk = Disk::new(&tmp.0, test_vault()).unwrap();
         fs::write(tmp.0.join(INDEX_FILE), b"SCH1garbage").unwrap();
+        disk.write_blob(5, BlobKind::Payload, b"payload").unwrap();
         assert!(matches!(disk.read_index(), Err(Error::Corrupt(_))));
-        disk.quarantine_index();
+        disk.quarantine().unwrap();
         assert!(disk.read_index().unwrap().is_none());
-        let moved = fs::read_dir(&tmp.0).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".bad-"));
-        assert!(moved);
+        let moved = |prefix: &str| {
+            let mut names = fs::read_dir(&tmp.0).unwrap().flatten().map(|e| e.file_name().into_string().unwrap());
+            names.any(|n| n.starts_with(prefix))
+        };
+        assert!(moved("history.idx.bad-"));
+        assert_eq!(moved("blobs.bad-"), cfg!(not(windows)));
+        assert_eq!(disk.read_blob(5, BlobKind::Payload).is_ok(), cfg!(windows));
+        disk.write_blob(5, BlobKind::Payload, b"a new one").unwrap();
+        assert!(disk.quarantine().is_err(), "there is no index to move");
     }
 
     #[test]
     fn blobs_round_trip_and_cleanup() {
         let tmp = TempDir::new("blobs");
-        let disk = Disk::new(&tmp.0).unwrap();
+        let disk = Disk::new(&tmp.0, test_vault()).unwrap();
         disk.write_blob(5, BlobKind::Image, b"synthetic image bytes").unwrap();
         disk.write_blob(5, BlobKind::Thumb, b"thumb").unwrap();
         disk.write_blob(6, BlobKind::Payload, b"payload").unwrap();
@@ -335,6 +362,15 @@ pub(crate) mod tests {
         disk.delete_blobs(5);
         disk.delete_blobs(5); // idempotent
         assert!(disk.read_blob(5, BlobKind::Image).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("mode");
+        atomic_write(&tmp.0.join("f"), b"x").unwrap();
+        assert_eq!(fs::metadata(tmp.0.join("f")).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

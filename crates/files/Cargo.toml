@@ -2,7 +2,7 @@
 name = "sauron-files"
 version = "0.1.0"
 edition = "2024"
-description = "Background file & folder name index with fuzzy search for the Sauron launcher (Windows)."
+description = "Background file & folder name index with fuzzy search for the Sauron launcher (Windows and macOS)."
 license = "MIT"
 publish = false
 
@@ -13,7 +13,7 @@ notify = { version = "9", default-features = false }
 nucleo-matcher = "0.3"
 rayon = "1"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
     "Win32_Foundation",
@@ -26,6 +26,36 @@ features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# The FSEvents backend: one stream for the whole tree, where kqueue would open every file.
+notify = { version = "9", default-features = false, features = ["macos_fsevent"] }
+objc2 = { version = "0.6", features = ["std"] }
+sauron-mac = { path = "../mac" }
+# macOS treats composed and decomposed accents in file names as equal, and so must the index.
+unicode-normalization = "0.1"
+
+# Spotlight's query API, for the recent files (see src/mac/recent.rs).
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-services]
+version = "0.3"
+default-features = false
+features = ["std", "MDItem", "MDQuery", "Metadata"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-core-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "CFArray", "CFBase", "CFDate", "CFNumber", "CFRunLoop", "CFString"]
+
+# Which file name extensions are packages (see src/mac/packages.rs).
+[target.'cfg(target_os = "macos")'.dependencies.objc2-uniform-type-identifiers]
+version = "0.3"
+default-features = false
+features = ["std", "UTCoreTypes", "UTType"]
+
+[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
+version = "0.3"
+default-features = false
+features = ["std", "NSString"]
 
 [dev-dependencies]
 tempfile = "3"

@@ -7,7 +7,7 @@ use std::time::Duration;
 use egui::{Color32, TextureHandle, TextureOptions};
 use sauron_clipboard::{ClipEntry, ClipKind, ClipboardHistory, PasteOptions, parse_color};
 
-use super::{Detail, DetailBody, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, ago, tile};
+use super::{Detail, DetailBody, Notice, Outcome, Row, RowIcon, View, ViewAction, ViewCtx, ago, tile};
 use crate::theme::{Palette, lerp};
 
 pub struct ClipboardView {
@@ -203,6 +203,8 @@ impl View for ClipboardView {
                 let plain = label == "Paste as Plain Text";
                 match self.history.paste(e.id, PasteOptions { plain_text: plain, target_window: ctx.prev_foreground }) {
                     Ok(()) => Outcome::Hide,
+                    #[cfg(target_os = "macos")]
+                    Err(err @ sauron_clipboard::Error::PasteNotAllowed) => Outcome::NotAllowed(format!("Couldn't paste: {err}")),
                     Err(err) => Outcome::Toast(format!("Couldn't paste: {err}")),
                 }
             }
@@ -233,6 +235,10 @@ impl View for ClipboardView {
             }
             _ => Outcome::Stay,
         }
+    }
+
+    fn notice(&self) -> Option<Notice> {
+        self.history.notice().map(|text| Notice { text, buttons: Vec::new() })
     }
 
     fn empty_text(&self) -> String {

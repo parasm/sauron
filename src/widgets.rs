@@ -12,6 +12,7 @@ use egui::{
 use crate::config::Widgets;
 use crate::platform::media::{MediaCmd, MediaState};
 use crate::platform::stats::{HISTORY, StatsSnapshot};
+use crate::platform::wording::per_os;
 use crate::theme::{Palette, SEMIBOLD, alpha, lerp};
 
 pub const CARD_H: f32 = 96.0;
@@ -41,8 +42,7 @@ fn card_bg(painter: &Painter, p: &Palette, rect: Rect) {
 }
 
 fn one_line(text: &str, font: FontId, color: Color32, max_w: f32) -> LayoutJob {
-    let mut job = LayoutJob::default();
-    job.wrap = TextWrapping::truncate_at_width(max_w);
+    let mut job = LayoutJob { wrap: TextWrapping::truncate_at_width(max_w), ..Default::default() };
     job.append(text, 0.0, TextFormat { font_id: font, color, valign: Align::Center, ..Default::default() });
     job
 }
@@ -91,7 +91,7 @@ pub fn media_card(
         };
         (title, sub)
     } else {
-        ("Nothing playing".to_owned(), "Play something in Spotify, a browser or any player".to_owned())
+        ("Nothing playing".to_owned(), per_os!(win: "Play something in Spotify, a browser or any player", mac: "Play something in Spotify or Music").to_owned())
     };
     let g = painter.layout_job(one_line(&title, FontId::new(14.5, FontFamily::Name(SEMIBOLD.into())), p.text_primary, text_w));
     painter.galley(pos2(x0, rect.top() + 15.0), g, p.text_primary);
@@ -147,11 +147,12 @@ pub fn media_card(
     // Volume: speaker (mute toggle) + slider + percentage.
     let spk_c = pos2(x0 + 118.0, cy);
     let (spk_h, spk_click) = button("mute", spk_c, 11.0);
-    if spk_h {
+    if spk_h && !m.no_volume {
         painter.circle_filled(spk_c, 13.0, p.surface_selected);
     }
-    speaker_icon(&painter, spk_c, if m.muted { p.text_muted } else { p.text_secondary }, m.muted, m.volume);
-    if spk_click {
+    let speaker_col = if m.no_volume { alpha(p.text_muted, 0.4) } else if m.muted { p.text_muted } else { p.text_secondary };
+    speaker_icon(&painter, spk_c, speaker_col, m.muted, m.volume);
+    if spk_click && !m.no_volume {
         cmds.push(MediaCmd::ToggleMute);
     }
 
@@ -159,6 +160,10 @@ pub fn media_card(
     let rail = Rect::from_min_max(pos2(x0 + 136.0, cy - 2.0), pos2(rect.right() - 14.0 - pct_w - 8.0, cy + 2.0));
     let level = if m.muted { 0.0 } else { m.volume.clamp(0.0, 1.0) };
     let mut knob_big = false;
+    if m.no_volume {
+        painter.rect_filled(rail, 2.0, alpha(p.surface_hover, 0.5));
+        return cmds;
+    }
     if interactive && rail.width() > 20.0 {
         let resp = ui.interact(rail.expand2(vec2(6.0, 9.0)), Id::unique("sauron-volume"), Sense::click_and_drag());
         knob_big = resp.hovered() || resp.dragged();

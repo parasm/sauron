@@ -13,6 +13,7 @@ use egui::{
 use crate::config::{Config, Shortcuts};
 use crate::hotkey::{HotkeyAction, display_keys};
 use crate::platform::paths;
+use crate::platform::wording::{self, ENTER_KEY, PRIMARY_KEY, per_os};
 use crate::theme::{self, GROUPS, Palette, SEMIBOLD, alpha, lerp, parse_hex, to_hex};
 use crate::ui_kit::{keycaps_ltr, section};
 
@@ -58,7 +59,7 @@ impl Tab {
             Tab::Snippets => "✂",
             Tab::Automations => "⚡",
             Tab::Gaming => "🎮",
-            Tab::Features => "🧩",
+            Tab::Features => per_os!(win: "🧩", mac: "🔧"),
             Tab::Widgets => "📊",
             Tab::General => "⚙",
         }
@@ -92,6 +93,13 @@ pub struct SettingsUi {
     /// Cached `has_key` per provider so the UI doesn't hit Credential Manager every frame.
     ai_key_cache: Option<(String, bool)>,
     ai_key_notice: Option<String>,
+    /// A key is being saved or removed.
+    ai_key_busy: bool,
+    /// Whether macOS lets Sauron use Accessibility, and when that was last checked.
+    #[cfg(target_os = "macos")]
+    accessibility: Option<(std::time::Instant, bool)>,
+    #[cfg(target_os = "macos")]
+    asked_for_accessibility: bool,
 }
 
 #[derive(Default)]
@@ -104,8 +112,14 @@ pub struct Changes {
     pub quicklinks: bool,
     /// Clipboard / snippets / files / scripts / windows / AI settings changed.
     pub features: bool,
-    /// An AI key was saved or removed (not persisted in config, but affects readiness).
-    pub ai_key_changed: bool,
+    /// Feature settings changed that shouldn't take effect half finished: while the user types a
+    /// folder, or drags the slider that says how much of the clipboard history to keep.
+    pub typed: bool,
+    /// The user is still typing or dragging one of those.
+    pub typing: bool,
+    /// Save this provider's API key, or remove it (`None`). The app answers through
+    /// [`SettingsUi::ai_key_done`].
+    pub ai_key: Option<(String, Option<String>)>,
     /// "Test connection" was clicked.
     pub ai_test: bool,
     /// Automations were added/edited/removed (root items need a rebuild).
@@ -122,8 +136,14 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// Takes note of a control whose value is only applied once the user is done with it.
+    fn when_done(&mut self, edit: Edit) {
+        self.typed |= edit.changed;
+        self.typing |= edit.busy;
+    }
+
     pub fn needs_save(&self) -> bool {
-        self.theme || self.shortcuts || self.widgets || self.autostart || self.taskbar || self.quicklinks || self.features || self.gaming || self.other
+        self.theme || self.shortcuts || self.widgets || self.autostart || self.taskbar || self.quicklinks || self.features || self.typed || self.gaming || self.other
     }
 }
 
@@ -149,7 +169,28 @@ impl SettingsUi {
             ai_key_input: String::new(),
             ai_key_cache: None,
             ai_key_notice: None,
+            ai_key_busy: false,
+            #[cfg(target_os = "macos")]
+            accessibility: None,
+            #[cfg(target_os = "macos")]
+            asked_for_accessibility: false,
         }
+    }
+
+    /// An API key was saved (`saved`) or removed, or that failed.
+    pub fn ai_key_done(&mut self, provider: String, saved: bool, result: &Result<(), String>) {
+        self.ai_key_busy = false;
+        self.ai_key_notice = Some(match (result, saved) {
+            (Ok(()), true) => {
+                self.ai_key_input.clear();
+                "Key saved".into()
+            }
+            (Ok(()), false) => "Key removed".into(),
+            (Err(e), true) => format!("Couldn't save the key: {e}"),
+            (Err(e), false) => format!("Couldn't remove the key: {e}"),
+        });
+        // After a failure, find out what is stored now.
+        self.ai_key_cache = result.is_ok().then_some((provider, saved));
     }
 
     pub fn draw(&mut self, ui: &mut Ui, rect: Rect, cfg: &mut Config, p: &Palette) -> Changes {
@@ -316,7 +357,10 @@ impl SettingsUi {
     fn shortcuts(&mut self, ui: &mut Ui, cfg: &mut Config, p: &Palette, ch: &mut Changes) {
         section(ui, p, "Global shortcuts");
         ui.label(
-            RichText::new("Work anywhere in Windows, even while the Eye is closed. Click a shortcut, then press the new keys (Backspace clears).")
+            RichText::new(per_os!(
+                win: "Work anywhere in Windows, even while the Eye is closed. Click a shortcut, then press the new keys (Backspace clears).",
+                mac: "Work in every app, even while the Eye is closed. Click a shortcut, then press the new keys (Delete clears).",
+            ))
                 .size(12.5)
                 .color(p.text_secondary),
         );
@@ -371,7 +415,7 @@ impl SettingsUi {
         section(ui, p, "Command hotkeys");
         if cfg.item_hotkeys.is_empty() {
             ui.label(
-                RichText::new("Give any app, command or quicklink its own shortcut: select it in Sauron, press Ctrl+K → Set Hotkey…")
+                RichText::new(wording::keys("Give any app, command or quicklink its own shortcut: select it in Sauron, press Ctrl+K → Set Hotkey…"))
                     .size(12.5)
                     .color(p.text_secondary),
             );
@@ -401,12 +445,12 @@ impl SettingsUi {
 
         section(ui, p, "Inside Sauron");
         key_table(ui, p, &[
-            (&["Ctrl", ","], "Settings"),
-            (&["Ctrl", "K"], "All actions for the selection"),
-            (&["↵"], "Open the selected result"),
-            (&["Ctrl", "↵"], "Secondary action (e.g. run as admin)"),
+            (&[PRIMARY_KEY, ","], "Settings"),
+            (&[PRIMARY_KEY, "K"], "All actions for the selection"),
+            (&[ENTER_KEY], "Open the selected result"),
+            (&[PRIMARY_KEY, ENTER_KEY], per_os!(win: "Secondary action (e.g. run as admin)", mac: "Secondary action (e.g. show in Finder)")),
             (&["Tab"], "Autocomplete / start a quicklink search"),
-            (&["↑", "↓"], "Move (also Ctrl+N / Ctrl+P)"),
+            (&["↑", "↓"], per_os!(win: "Move (also Ctrl+N / Ctrl+P)", mac: "Move (also ⌃N / ⌃P)")),
             (&["Esc"], "Close, or go back"),
         ]);
     }
@@ -591,7 +635,7 @@ impl SettingsUi {
         };
         section(ui, p, "Automations");
         ui.label(
-            RichText::new("A trigger and a list of steps, like Shortcuts. Every automation is also a command in the Eye (give it an alias or hotkey with Ctrl+K). Drag the ⋮⋮ handle to reorder steps.")
+            RichText::new(wording::keys("A trigger and a list of steps, like Shortcuts. Every automation is also a command in the Eye (give it an alias or hotkey with Ctrl+K). Drag the ⋮⋮ handle to reorder steps."))
                 .size(12.5)
                 .color(p.text_secondary),
         );
@@ -667,7 +711,7 @@ impl SettingsUi {
                     ui.add(egui::TextEdit::singleline(&mut d.icon).desired_width(36.0)).on_hover_text("Emoji");
                     ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(200.0).hint_text("Name"));
                     ui.checkbox(&mut d.enabled, "Enabled");
-                    ui.checkbox(&mut d.confirm, "Confirm before running").on_hover_text("Press ↵ twice in the Eye");
+                    ui.checkbox(&mut d.confirm, "Confirm before running").on_hover_text(format!("Press {ENTER_KEY} twice in the Eye"));
                     if ui.button("▶ Run now").clicked() {
                         ch.run_workflow = Some(d.id.clone());
                     }
@@ -704,7 +748,7 @@ impl SettingsUi {
                             ui.add(egui::DragValue::new(minutes).range(1..=1440).suffix(" min"));
                         }
                         Trigger::AppStarts { exe } | Trigger::AppQuits { exe } => {
-                            ui.add(egui::TextEdit::singleline(exe).desired_width(160.0).hint_text("steam.exe"));
+                            ui.add(egui::TextEdit::singleline(exe).desired_width(160.0).hint_text(per_os!(win: "steam.exe", mac: "Steam")));
                         }
                         Trigger::Manual | Trigger::SauronStarts | Trigger::Fullscreen => {}
                     }
@@ -739,11 +783,12 @@ impl SettingsUi {
 
         section(ui, p, "Clipboard history");
         ch.features |= ui.checkbox(&mut cfg.clipboard.enabled, "Record what you copy (text, images, files, colours)").changed();
-        note(ui, "Stored encrypted on this PC only. Password managers are skipped automatically.");
+        note(ui, per_os!(win: "Stored encrypted on this PC only. Password managers are skipped automatically.", mac: "Stored encrypted on this Mac only. Password managers are skipped automatically."));
         ui.add_enabled_ui(cfg.clipboard.enabled, |ui| {
-            ch.features |= ui.add(Slider::new(&mut cfg.clipboard.keep_days, 0..=365).text("Keep for days (0 = forever)")).changed();
-            ch.features |= ui.add(Slider::new(&mut cfg.clipboard.max_entries, 100..=5000).text("Max entries")).changed();
-            ch.features |= lines_editor(ui, p, "Never record from these apps (one .exe per line)", &mut cfg.clipboard.excluded_apps);
+            // On the way to 90 lies 9, which would delete most of the history.
+            ch.when_done(patient_slider(ui, Slider::new(&mut cfg.clipboard.keep_days, 0..=365).text("Keep for days (0 = forever)")));
+            ch.when_done(patient_slider(ui, Slider::new(&mut cfg.clipboard.max_entries, 100..=5000).text("Max entries")));
+            ch.when_done(lines_editor(ui, p, per_os!(win: "Never record from these apps (one .exe per line)", mac: "Never record from these apps (one name per line)"), &mut cfg.clipboard.excluded_apps));
         });
 
         section(ui, p, "Snippets");
@@ -763,24 +808,36 @@ impl SettingsUi {
                 }
             });
             ch.features |= ui.checkbox(&mut cfg.snippets.expand_within_words, "Also expand in the middle of a word").changed();
-            ch.features |= lines_editor(ui, p, "Don't expand in these apps (one .exe per line)", &mut cfg.snippets.disabled_apps);
+            ch.when_done(lines_editor(ui, p, per_os!(win: "Don't expand in these apps (one .exe per line)", mac: "Don't expand in these apps (one name per line)"), &mut cfg.snippets.disabled_apps));
         });
 
         section(ui, p, "File search");
         ch.features |= ui.checkbox(&mut cfg.files.enabled, "Index your files for Search Files").changed();
         ui.add_enabled_ui(cfg.files.enabled, |ui| {
             ch.features |= ui.checkbox(&mut cfg.files.in_root_search, "Show matching files in the main search too").changed();
+            #[cfg(target_os = "macos")]
+            {
+                let mut on = cfg.files.protected_folders == Some(true);
+                if ui
+                    .checkbox(&mut on, "Also search Desktop, Documents, Downloads and iCloud Drive")
+                    .on_hover_text("macOS asks you once for each of these folders. Sauron only reads file names there.")
+                    .changed()
+                {
+                    cfg.files.protected_folders = Some(on);
+                    ch.features = true;
+                }
+            }
             ch.features |= ui.checkbox(&mut cfg.files.include_hidden, "Include hidden files").changed();
             ch.features |= ui.checkbox(&mut cfg.files.respect_ignore_files, "Honour .gitignore / .ignore / .sauronignore").changed();
-            ch.features |= lines_editor(ui, p, "Folders to index (one per line; empty = your user folder)", &mut cfg.files.roots);
-            ch.features |= lines_editor(ui, p, "Extra ignore patterns (e.g. *.log, build/**)", &mut cfg.files.extra_ignores);
+            ch.when_done(lines_editor(ui, p, "Folders to index (one per line; empty = your user folder)", &mut cfg.files.roots));
+            ch.when_done(lines_editor(ui, p, "Extra ignore patterns (e.g. *.log, build/**)", &mut cfg.files.extra_ignores));
         });
 
         section(ui, p, "Script commands");
-        ch.features |= ui.checkbox(&mut cfg.scripts.enabled, "Run .ps1 / .bat / .py / .js scripts as commands").changed();
+        ch.features |= ui.checkbox(&mut cfg.scripts.enabled, per_os!(win: "Run .ps1 / .bat / .py / .js scripts as commands", mac: "Run .sh / .py / .js / .rb / .swift / .applescript scripts as commands")).changed();
         note(ui, "Raycast-style metadata comments (@raycast.title, @raycast.mode …) turn any script into a command.");
         ui.add_enabled_ui(cfg.scripts.enabled, |ui| {
-            ch.features |= lines_editor(ui, p, "Script folders (one per line; empty = Sauron\\scripts in the data folder)", &mut cfg.scripts.dirs);
+            ch.when_done(lines_editor(ui, p, per_os!(win: "Script folders (one per line; empty = Sauron\\scripts in the data folder)", mac: "Script folders (one per line; empty = the scripts folder in the data folder)"), &mut cfg.scripts.dirs));
             if ui.button("Open scripts folder").clicked() {
                 let dir = paths::data_dir().join("scripts");
                 let _ = std::fs::create_dir_all(&dir);
@@ -794,7 +851,10 @@ impl SettingsUi {
 
         section(ui, p, "AI (bring your own key)");
         ch.features |= ui.checkbox(&mut cfg.ai.enabled, "Enable Quick AI, AI Chat and AI commands").changed();
-        note(ui, "Requests go straight from this PC to the provider you choose. Keys are kept in Windows Credential Manager, never in config files.");
+        note(ui, per_os!(
+            win: "Requests go straight from this PC to the provider you choose. Keys are kept in Windows Credential Manager, never in config files.",
+            mac: "Requests go straight from this Mac to the provider you choose. Keys are kept in your Keychain, never in config files.",
+        ));
         ui.add_enabled_ui(cfg.ai.enabled, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Provider").size(13.0).color(p.text_primary));
@@ -830,29 +890,18 @@ impl SettingsUi {
                 let has_key = self.ai_key_cache.as_ref().is_some_and(|(_, k)| *k);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("API key").size(13.0).color(p.text_primary));
-                    let hint = if has_key { "saved in Windows Credential Manager; paste a new one to replace it" } else { "paste your key" };
+                    let hint = if has_key { per_os!(win: "saved in Windows Credential Manager; paste a new one to replace it", mac: "saved in your Keychain; paste a new one to replace it") } else { "paste your key" };
                     ui.add(egui::TextEdit::singleline(&mut self.ai_key_input).password(true).hint_text(hint).desired_width(300.0));
-                    let can_save = !self.ai_key_input.trim().is_empty();
-                    if ui.add_enabled(can_save, egui::Button::new("Save")).clicked() {
-                        self.ai_key_notice = Some(match sauron_ai::secrets::set_key(&provider, self.ai_key_input.trim()) {
-                            Ok(()) => {
-                                self.ai_key_input.clear();
-                                self.ai_key_cache = Some((provider.clone(), true));
-                                ch.ai_key_changed = true;
-                                "Key saved".into()
-                            }
-                            Err(e) => format!("Couldn't save the key: {e}"),
-                        });
+                    let key = self.ai_key_input.trim();
+                    if ui.add_enabled(!key.is_empty() && !self.ai_key_busy, egui::Button::new("Save")).clicked() {
+                        ch.ai_key = Some((provider.clone(), Some(key.to_owned())));
                     }
-                    if has_key && ui.button("Remove").clicked() {
-                        self.ai_key_notice = Some(match sauron_ai::secrets::delete_key(&provider) {
-                            Ok(()) => {
-                                self.ai_key_cache = Some((provider.clone(), false));
-                                ch.ai_key_changed = true;
-                                "Key removed".into()
-                            }
-                            Err(e) => format!("Couldn't remove the key: {e}"),
-                        });
+                    if has_key && ui.add_enabled(!self.ai_key_busy, egui::Button::new("Remove")).clicked() {
+                        ch.ai_key = Some((provider.clone(), None));
+                    }
+                    if ch.ai_key.is_some() {
+                        self.ai_key_busy = true;
+                        self.ai_key_notice = None;
                     }
                 });
                 let status = if has_key { "Key: saved ✓" } else { "Key: not set. Get one from the provider's console, paste it above and press Save." };
@@ -875,20 +924,25 @@ impl SettingsUi {
         let g = &mut cfg.gaming;
         section(ui, p, "Close background apps");
         ui.label(
-            RichText::new(
-                "The “Close Background Apps” command (and automation step) closes every app that isn't on this list. \
+            RichText::new(per_os!(
+                win: "The “Close Background Apps” command (and automation step) closes every app that isn't on this list. \
                  Windows itself, drivers, the shell and Sauron are always protected.",
-            )
+                mac: "The “Close Background Apps” command (and automation step) quits every app that isn't on this list, \
+                 the polite way: apps with unsaved work can still ask. macOS itself, Finder, menu bar apps and Sauron are always protected.",
+            ))
             .size(12.5)
             .color(p.text_secondary),
         );
-        ch.gaming |= lines_editor(ui, p, "Always keep (one per line: steam.exe, discord.exe, or a path like C:\\Games\\**)", &mut g.whitelist);
+        ch.gaming |= lines_editor(ui, p, per_os!(win: "Always keep (one per line: steam.exe, discord.exe, or a path like C:\\Games\\**)", mac: "Always keep (one per line: Steam, Discord, or a path like /Applications/Games/**)"), &mut g.whitelist).changed;
         ch.gaming |= ui.checkbox(&mut g.keep_foreground, "Never close the app in front").changed();
         ch.gaming |= ui.checkbox(&mut g.only_background, "Only close apps without a visible window").changed();
 
         section(ui, p, "Night mode");
         ui.label(
-            RichText::new("“Night Mode” dims and warms every screen (gamma), no matter what the monitor supports. Windows won't go below 50% this way, and warmth uses some of that range; for darker, add hardware brightness below.")
+            RichText::new(per_os!(
+                win: "“Night Mode” dims and warms every screen (gamma), no matter what the monitor supports. Windows won't go below 50% this way, and warmth uses some of that range; for darker, add hardware brightness below.",
+                mac: "“Night Mode” dims and warms every screen (gamma), no matter what the monitor supports, on top of Night Shift if you use it.",
+            ))
                 .size(12.5)
                 .color(p.text_secondary),
         );
@@ -902,7 +956,7 @@ impl SettingsUi {
             ui.label(RichText::new("Warmth").size(12.5).color(p.text_secondary));
             ch.gaming |= ui.add(egui::Slider::new(&mut g.night_warmth, 0..=100).suffix("%")).changed();
         });
-        ch.gaming |= ui.checkbox(&mut g.night_hardware, "Also lower the hardware brightness (laptop panel, DDC/CI monitors)").changed();
+        ch.gaming |= ui.checkbox(&mut g.night_hardware, per_os!(win: "Also lower the hardware brightness (laptop panel, DDC/CI monitors)", mac: "Also lower the brightness of the built-in display")).changed();
         ui.add_enabled_ui(g.night_hardware, |ui| {
             ui.indent("sauron-night-hw", |ui| {
                 ui.horizontal(|ui| {
@@ -915,7 +969,10 @@ impl SettingsUi {
 
         section(ui, p, "Mouse");
         ui.label(
-            RichText::new("“Mouse: Gaming Profile” applies this; “Mouse: Restore” puts your usual settings back. Speed 10 with precision off is raw 1:1 input. Hardware DPI can only be changed in your mouse's own software.")
+            RichText::new(per_os!(
+                win: "“Mouse: Gaming Profile” applies this; “Mouse: Restore” puts your usual settings back. Speed 10 with precision off is raw 1:1 input. Hardware DPI can only be changed in your mouse's own software.",
+                mac: "“Mouse: Gaming Profile” applies this; “Mouse: Restore” puts your usual settings back. Hardware DPI can only be changed in your mouse's own software.",
+            ))
                 .size(12.5)
                 .color(p.text_secondary),
         );
@@ -924,7 +981,19 @@ impl SettingsUi {
             ui.label(RichText::new("Pointer speed").size(12.5).color(p.text_secondary));
             ch.gaming |= ui.add(egui::Slider::new(&mut g.mouse_speed, 1..=20)).changed();
         });
-        ch.gaming |= ui.checkbox(&mut g.mouse_acceleration, "Enhance pointer precision (acceleration)").changed();
+        ch.gaming |= ui.checkbox(&mut g.mouse_acceleration, per_os!(win: "Enhance pointer precision (acceleration)", mac: "Pointer acceleration")).changed();
+
+        #[cfg(target_os = "macos")]
+        {
+            section(ui, p, "Games");
+            if ui
+                .checkbox(&mut g.games_on_all_disks, "Also list Steam and Epic games on external and network disks")
+                .on_hover_text("macOS asks you whether Sauron may look there.")
+                .changed()
+            {
+                ch.features = true;
+            }
+        }
 
         section(ui, p, "In the Eye");
         for line in [
@@ -964,19 +1033,24 @@ impl SettingsUi {
         ch.other |= ui.add(Slider::new(&mut cfg.max_results, 4..=12).text("Visible results")).changed();
         ch.other |= ui.checkbox(&mut cfg.hide_on_blur, "Hide when Sauron loses focus").changed();
 
-        section(ui, p, "Windows");
-        ch.autostart |= ui.checkbox(&mut cfg.launch_at_login, "Launch Sauron when Windows starts").changed();
+        section(ui, p, per_os!(win: "Windows", mac: "macOS"));
+        ch.autostart |= ui.checkbox(&mut cfg.launch_at_login, per_os!(win: "Launch Sauron when Windows starts", mac: "Launch Sauron at login")).changed();
         ui.label(
             RichText::new("Starts quietly in the background; the Eye opens only when you summon it.")
                 .size(12.0)
                 .color(p.text_muted),
         );
-        ch.taskbar |= ui.checkbox(&mut cfg.show_in_taskbar, "Show Sauron in the taskbar").changed();
+        ch.taskbar |= ui.checkbox(&mut cfg.show_in_taskbar, per_os!(win: "Show Sauron in the taskbar", mac: "Show Sauron in the Dock")).changed();
         ui.label(
-            RichText::new("Keeps a taskbar button while Sauron runs: click it (or Alt+Tab to it) to summon the Eye. Off = tray only.")
+            RichText::new(per_os!(
+                win: "Keeps a taskbar button while Sauron runs: click it (or Alt+Tab to it) to summon the Eye. Off = tray only.",
+                mac: "Also puts Sauron in the ⌘Tab switcher; click the Dock icon to summon the Eye. Off = menu bar only.",
+            ))
                 .size(12.0)
                 .color(p.text_muted),
         );
+        #[cfg(target_os = "macos")]
+        self.permissions(ui, p);
 
         section(ui, p, "Files");
         ui.label(RichText::new(paths::config_file().display().to_string()).monospace().size(11.5).color(p.text_muted));
@@ -985,7 +1059,50 @@ impl SettingsUi {
             ch.open_folder |= ui.button("Open data folder").clicked();
         });
         ui.label(
-            RichText::new("Drop aura.png, iris.png and pupil.png into assets\\eye\\ in the data folder to replace the Eye artwork.")
+            RichText::new(per_os!(
+                win: "Drop aura.png, iris.png and pupil.png into assets\\eye\\ in the data folder to replace the Eye artwork.",
+                mac: "Drop aura.png, iris.png and pupil.png into assets/eye/ in the data folder to replace the Eye artwork.",
+            ))
+                .size(12.0)
+                .color(p.text_muted),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SettingsUi {
+    /// The one permission much of Sauron depends on. macOS lets nobody but the user grant it.
+    fn permissions(&mut self, ui: &mut Ui, p: &Palette) {
+        use sauron_mac::permissions::{self, Pane};
+        section(ui, p, "Permissions");
+        let allowed = match self.accessibility {
+            Some((at, allowed)) if at.elapsed().as_secs() < 1 => allowed,
+            _ => {
+                let allowed = permissions::accessibility();
+                self.accessibility = Some((std::time::Instant::now(), allowed));
+                allowed
+            }
+        };
+        let (mark, color, text) = if allowed {
+            ("✓", p.ok, "Accessibility is allowed.")
+        } else {
+            ("✕", p.warn, "Accessibility is not allowed yet.")
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(mark).size(14.0).color(color));
+            ui.label(RichText::new(text).size(13.0).color(p.text_primary));
+            if !allowed && ui.button("Allow…").clicked() {
+                // macOS's own dialog adds Sauron to the list in System Settings and leads there.
+                // Should that not show again, go to the list directly.
+                if std::mem::replace(&mut self.asked_for_accessibility, true) {
+                    let _ = permissions::open_settings(Pane::Accessibility).map_err(|e| log::warn!("{e}"));
+                } else {
+                    permissions::prompt_accessibility();
+                }
+            }
+        });
+        ui.label(
+            RichText::new("Needed to paste into other apps, expand snippets, read selected text, move or close windows, and for the play and skip keys.")
                 .size(12.0)
                 .color(p.text_muted),
         );
@@ -1006,7 +1123,7 @@ fn steps_editor(ui: &mut Ui, p: &Palette, steps: &mut Vec<crate::automation::Ste
     let mut moved: Option<(usize, usize)> = None;
     let n = steps.len();
     let inner_w = (width - 16.0).max(200.0);
-    for i in 0..n {
+    for (i, step) in steps.iter_mut().enumerate() {
         let row_id = list_id.with(i);
         let resp = ui
             .dnd_drag_source(row_id, StepDrag { list: list_id, index: i }, |ui| {
@@ -1028,9 +1145,9 @@ fn steps_editor(ui: &mut Ui, p: &Palette, steps: &mut Vec<crate::automation::Ste
                         if i + 1 < n && ui.small_button("▼").on_hover_text("Move down").clicked() {
                             moved = Some((i, i + 1));
                         }
-                        step_params(ui, p, &mut steps[i]);
+                        step_params(ui, p, step);
                     });
-                    if let Step::If { then, otherwise, .. } = &mut steps[i] {
+                    if let Step::If { then, otherwise, .. } = step {
                         ui.indent(row_id.with("then"), |ui| {
                             let nested_w = inner_w - 24.0;
                             ui.label(RichText::new("then").size(11.5).color(p.accent_soft));
@@ -1091,7 +1208,7 @@ fn step_params(ui: &mut Ui, p: &Palette, step: &mut crate::automation::Step) {
         }
         Step::Open { target } => {
             label(ui, "Open");
-            ui.add(egui::TextEdit::singleline(target).desired_width(200.0).hint_text("https://…, C:\\folder, file"));
+            ui.add(egui::TextEdit::singleline(target).desired_width(200.0).hint_text(per_os!(win: "https://…, C:\\folder, file", mac: "https://…, ~/folder, file")));
         }
         Step::RunCommand { title } => {
             label(ui, "Run command");
@@ -1117,10 +1234,9 @@ fn step_params(ui: &mut Ui, p: &Palette, step: &mut crate::automation::Step) {
         }
         Step::KillBackground { whitelist } => {
             label(ui, "Close background apps, keep");
-            let mut s = whitelist.join(", ");
-            if ui.add(egui::TextEdit::singleline(&mut s).desired_width(180.0).hint_text("discord.exe, spotify.exe")).changed() {
-                *whitelist = s.split(',').map(str::trim).filter(|x| !x.is_empty()).map(String::from).collect();
-            }
+            list_editor(ui, whitelist, ',', |ui, text| {
+                ui.add(egui::TextEdit::singleline(text).desired_width(180.0).hint_text(per_os!(win: "discord.exe, spotify.exe", mac: "Discord, Spotify")))
+            });
         }
         Step::NightMode { on, brightness, warmth } => {
             label(ui, "Night mode");
@@ -1138,7 +1254,7 @@ fn step_params(ui: &mut Ui, p: &Palette, step: &mut crate::automation::Step) {
         Step::MouseProfile { speed, acceleration } => {
             label(ui, "Mouse");
             ui.spacing_mut().slider_width = 70.0;
-            ui.checkbox(acceleration, "enhance precision");
+            ui.checkbox(acceleration, per_os!(win: "enhance precision", mac: "pointer acceleration"));
             newline(ui);
             ui.label(RichText::new("speed").size(12.5).color(p.text_secondary));
             ui.add(egui::Slider::new(speed, 1..=20));
@@ -1172,7 +1288,7 @@ fn step_params(ui: &mut Ui, p: &Palette, step: &mut crate::automation::Step) {
                     }
                 }
                 Condition::AppRunning { exe } | Condition::AppNotRunning { exe } => {
-                    ui.add(egui::TextEdit::singleline(exe).desired_width(140.0).hint_text("game.exe"));
+                    ui.add(egui::TextEdit::singleline(exe).desired_width(140.0).hint_text(per_os!(win: "game.exe", mac: "Game")));
                 }
             }
         }
@@ -1206,15 +1322,51 @@ fn add_step_menu(ui: &mut Ui, steps: &mut Vec<crate::automation::Step>, list_id:
     });
 }
 
-/// A "one item per line" editor for string lists. Returns true when the list changed.
-fn lines_editor(ui: &mut Ui, p: &Palette, label: &str, items: &mut Vec<String>) -> bool {
+/// What the user is doing with a control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Edit {
+    changed: bool,
+    /// Still typing or dragging.
+    busy: bool,
+}
+
+/// A slider for a setting that should only take effect when the user lets go.
+fn patient_slider(ui: &mut Ui, slider: Slider) -> Edit {
+    // Its number can be typed too, which counts when it is complete.
+    let resp = ui.add(slider.update_while_editing(false));
+    Edit { changed: resp.changed(), busy: resp.dragged() || resp.has_focus() }
+}
+
+/// A "one item per line" editor for string lists.
+fn lines_editor(ui: &mut Ui, p: &Palette, label: &str, items: &mut Vec<String>) -> Edit {
     ui.label(RichText::new(label).size(12.5).color(p.text_secondary));
-    let mut text = items.join("\n");
-    let changed = ui.add(egui::TextEdit::multiline(&mut text).desired_rows(2).desired_width(f32::INFINITY).font(FontId::monospace(12.0))).changed();
-    if changed {
-        *items = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+    list_editor(ui, items, '\n', |ui, text| {
+        ui.add(egui::TextEdit::multiline(text).desired_rows(2).desired_width(f32::INFINITY).font(FontId::monospace(12.0)))
+    })
+}
+
+/// Edits a list as text, drawn by `edit`.
+fn list_editor(ui: &mut Ui, items: &mut Vec<String>, separator: char, edit: impl FnOnce(&mut Ui, &mut String) -> egui::Response) -> Edit {
+    let parse = |text: &str| -> Vec<String> { text.split(separator).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect() };
+    let joined = |items: &[String]| items.join(if separator == ',' { ", " } else { "\n" });
+    // While the user types, the text is kept as it is. Made from the list again, it would lose
+    // each space, comma and line break before the next letter arrives.
+    let id = ui.next_auto_id().with("sauron-list-text");
+    let typed = ui.data(|d| d.get_temp::<String>(id)).filter(|text| parse(text) == *items);
+    let mut text = typed.unwrap_or_else(|| joined(items));
+    let resp = edit(ui, &mut text);
+    let busy = resp.has_focus();
+    if resp.changed() {
+        *items = parse(&text);
     }
-    changed
+    ui.data_mut(|d| {
+        if busy {
+            d.insert_temp(id, text);
+        } else {
+            d.remove::<String>(id);
+        }
+    });
+    Edit { changed: resp.changed(), busy }
 }
 
 fn key_table(ui: &mut Ui, p: &Palette, rows: &[(&[&str], &str)]) {
@@ -1248,4 +1400,112 @@ fn pretty(token: &str) -> String {
     let s = token.replace('_', " ");
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers};
+
+    /// A window with one control, driven by made-up input.
+    struct Screen(egui::Context);
+
+    impl Screen {
+        fn new() -> Self {
+            Self(egui::Context::default())
+        }
+
+        fn frame<R>(&self, events: Vec<Event>, mut draw: impl FnMut(&mut Ui) -> R) -> R {
+            let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0)));
+            let mut out = None;
+            let mut drawn = self.0.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| out = Some(draw(ui)));
+            drawn.textures_delta.clear(); // nobody will look at it
+            out.expect("drawn")
+        }
+
+        /// Clicks into the text and types, one key per frame.
+        fn type_into(&self, text: &str, mut draw: impl FnMut(&mut Ui) -> (Rect, Edit)) -> Edit {
+            let (rect, _) = self.frame(vec![], &mut draw);
+            let pos = rect.right_bottom() - vec2(3.0, 3.0);
+            let button = |pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(pos)], &mut draw);
+            self.frame(vec![button(true)], &mut draw);
+            self.frame(vec![button(false)], &mut draw);
+            let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+            self.frame(vec![key(Key::End)], &mut draw);
+            let mut last = Edit { changed: false, busy: false };
+            for c in text.chars() {
+                let event = if c == '\n' { key(Key::Enter) } else { Event::Text(c.to_string()) };
+                last = self.frame(vec![event], &mut draw).1;
+            }
+            last
+        }
+    }
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn lists_can_be_typed() {
+        for (before, typed, after) in [
+            (vec!["Passwords", "Enpass"], "\nMy Bank App", vec!["Passwords", "Enpass", "My Bank App"]),
+            (vec![], "Google Chrome\n\nSteam", vec!["Google Chrome", "Steam"]),
+            (vec!["~/Documents"], "\n~/Projects\n", vec!["~/Documents", "~/Projects"]),
+        ] {
+            let mut items = list(&before);
+            let edit = Screen::new().type_into(typed, |ui| {
+                let edit = lines_editor(ui, &Palette::from_config(&Config::default().theme), "Apps", &mut items);
+                (ui.min_rect(), edit)
+            });
+            assert_eq!(items, after);
+            assert!(edit.busy, "not to be applied yet");
+        }
+    }
+
+    #[test]
+    fn comma_lists_can_be_typed() {
+        let mut items = list(&["Discord"]);
+        Screen::new().type_into(", Google Chrome,Steam", |ui| {
+            let edit = list_editor(ui, &mut items, ',', |ui, text| ui.add(egui::TextEdit::singleline(text)));
+            (ui.min_rect(), edit)
+        });
+        assert_eq!(items, ["Discord", "Google Chrome", "Steam"]);
+    }
+
+    #[test]
+    fn lists_show_changes_from_elsewhere() {
+        let screen = Screen::new();
+        let mut items = list(&["a"]);
+        let mut shown = String::new();
+        let mut draw = |ui: &mut Ui, items: &mut Vec<String>| {
+            list_editor(ui, items, '\n', |ui, text| {
+                shown = text.clone();
+                ui.add(egui::TextEdit::multiline(text))
+            })
+        };
+        screen.frame(vec![], |ui| draw(ui, &mut items));
+        items.push("b".into());
+        screen.frame(vec![], |ui| draw(ui, &mut items));
+        assert_eq!(shown, "a\nb");
+    }
+
+    #[test]
+    fn sliders_wait_until_they_are_let_go() {
+        let screen = Screen::new();
+        let mut days = 90u32;
+        let mut draw = |ui: &mut Ui| {
+            let edit = patient_slider(ui, Slider::new(&mut days, 0..=365));
+            (edit, days)
+        };
+        let button = |x: f32, pressed| Event::PointerButton { pos: pos2(x, 10.0), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        screen.frame(vec![], &mut draw);
+        screen.frame(vec![Event::PointerMoved(pos2(40.0, 10.0))], &mut draw);
+        screen.frame(vec![button(40.0, true)], &mut draw);
+        let (edit, value) = screen.frame(vec![Event::PointerMoved(pos2(12.0, 10.0))], &mut draw);
+        assert!(edit.busy && value < 90, "{edit:?} {value}");
+        screen.frame(vec![button(12.0, false)], &mut draw);
+        let (edit, _) = screen.frame(vec![], &mut draw);
+        assert!(!edit.busy);
+    }
 }

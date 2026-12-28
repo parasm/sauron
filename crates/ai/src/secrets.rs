@@ -1,21 +1,35 @@
-//! API keys in Windows Credential Manager.
-//!
-//! Keys are stored as generic credentials (`CRED_TYPE_GENERIC`, `CRED_PERSIST_LOCAL_MACHINE`)
-//! under the target `Sauron/ai/<provider id>`, encrypted by Windows with the user's logon
-//! credentials and visible in *Control Panel → Credential Manager → Windows Credentials*.
+//! API keys in the system's credential store: Windows Credential Manager or the macOS Keychain.
 //! Keys never touch Sauron's config files or logs.
+//!
+//! **Windows.** Keys are stored as generic credentials (`CRED_TYPE_GENERIC`,
+//! `CRED_PERSIST_LOCAL_MACHINE`) under the target `Sauron/ai/<provider id>`, encrypted by Windows
+//! with the user's logon credentials and visible in *Control Panel → Credential Manager → Windows
+//! Credentials*.
+//!
+//! **macOS.** Keys are generic passwords in the login keychain, with the service `Sauron` and the
+//! account `Sauron/ai/<provider id>`, visible in *Keychain Access*. The app that saved a key reads
+//! it back silently. Any other app needs the user's permission, and a differently signed Sauron
+//! counts as another app (an ad-hoc signed build after every change). macOS then shows a dialog
+//! that blocks the caller until it is answered, so call [`get_key`], [`set_key`] and
+//! [`delete_key`] from a background thread there. [`has_key`] never asks. Saving a key again makes
+//! it belong to the build that saves it, which ends the questions after an update.
+//!
+//! **Elsewhere** there is no store: every function that needs one returns [`Error::Secrets`].
 
 use crate::error::{Error, Result};
 
 /// Prefix of every Sauron AI credential target.
 pub const TARGET_PREFIX: &str = "Sauron/ai/";
 
-/// Credential Manager target for a provider: `Sauron/ai/<provider id>`.
+/// Credential Manager target, or Keychain account, for a provider: `Sauron/ai/<provider id>`.
 pub fn target_name(provider_id: &str) -> String {
     format!("{TARGET_PREFIX}{provider_id}")
 }
 
 /// Stores (or replaces) the key for `provider_id`. Surrounding whitespace is trimmed.
+///
+/// On macOS replacing means removing the old key first, so if saving then fails there is none; the
+/// error says so, and [`has_key`] tells.
 pub fn set_key(provider_id: &str, key: &str) -> Result<()> {
     check_id(provider_id)?;
     let key = key.trim();
@@ -41,11 +55,15 @@ pub fn delete_key(provider_id: &str) -> Result<()> {
 }
 
 /// Whether a key is stored (errors count as "no").
+///
+/// On macOS this looks at the Keychain item's attributes only: the key isn't decrypted and no
+/// dialog appears, so it is fine on the UI thread. "Yes" doesn't promise that the user will let
+/// this build of Sauron read the key.
 pub fn has_key(provider_id: &str) -> bool {
-    matches!(get_key(provider_id), Ok(Some(_)))
+    check_id(provider_id).is_ok() && matches!(imp::exists(&target_name(provider_id)), Ok(true))
 }
 
-/// `CRED_MAX_CREDENTIAL_BLOB_SIZE`.
+/// `CRED_MAX_CREDENTIAL_BLOB_SIZE`. The Keychain takes more, but no API key is that long.
 const MAX_BLOB: usize = 2560;
 
 fn check_id(provider_id: &str) -> Result<()> {
@@ -55,8 +73,19 @@ fn check_id(provider_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The key in a stored blob, trimmed. A blank one counts as no key.
+#[cfg(any(windows, target_os = "macos", test))]
+fn key_from_blob(bytes: &[u8]) -> Result<Option<String>> {
+    match decode_blob(bytes) {
+        Some(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_owned())),
+        Some(_) => Ok(None),
+        None => Err(Error::Secrets("The stored API key isn't valid text. Enter it again in Settings → AI.".into())),
+    }
+}
+
 /// Decodes a credential blob: UTF-8 (what we write), falling back to UTF-16LE
 /// (what some other tools write).
+#[cfg(any(windows, target_os = "macos", test))]
 fn decode_blob(bytes: &[u8]) -> Option<String> {
     if let Ok(s) = std::str::from_utf8(bytes)
         && !s.contains('\0')
@@ -79,7 +108,7 @@ mod imp {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::decode_blob;
+    use super::key_from_blob;
     use crate::error::{Error, Result};
 
     fn wide(s: &str) -> Vec<u16> {
@@ -124,23 +153,16 @@ mod imp {
             Ok(()) => {
                 // SAFETY: on success `cred` points at a valid CREDENTIALW whose blob holds
                 // `CredentialBlobSize` bytes; we copy out before freeing.
-                let key = unsafe {
+                unsafe {
                     let c = &*cred;
                     let bytes = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
                         &[][..]
                     } else {
                         std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
                     };
-                    let key = decode_blob(bytes);
+                    let key = key_from_blob(bytes);
                     CredFree(cred as *const _);
                     key
-                };
-                match key {
-                    Some(k) if !k.trim().is_empty() => Ok(Some(k.trim().to_owned())),
-                    Some(_) => Ok(None),
-                    None => Err(Error::Secrets(
-                        "The stored API key isn't valid text. Enter it again in Settings → AI.".into(),
-                    )),
                 }
             }
             Err(e) if is_not_found(&e) => Ok(None),
@@ -157,14 +179,114 @@ mod imp {
             Err(e) => Err(Error::Secrets(format!("Couldn't remove the API key from Windows Credential Manager: {e}"))),
         }
     }
+
+    /// Credential Manager never asks, so reading the key is as good as looking for it.
+    pub fn exists(target: &str) -> Result<bool> {
+        Ok(read(target)?.is_some())
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+mod imp {
+    use sauron_mac::keychain;
+    use security_framework::item::{ItemClass, ItemSearchOptions};
+
+    use super::key_from_blob;
+    use crate::error::{Error, Result};
+
+    /// The service all of Sauron's Keychain items share; the account tells them apart.
+    const SERVICE: &str = "Sauron";
+
+    /// `errSecUserCanceled`: the user closed the Keychain dialog.
+    const CANCELLED: i32 = -128;
+    /// `errSecAuthFailed`: the user chose Deny.
+    const DENIED: i32 = -25293;
+    /// `errSecItemNotFound`
+    const NOT_FOUND: i32 = -25300;
+    /// `errSecInteractionNotAllowed`: the keychain is locked and macOS can't ask for its password.
+    const LOCKED: i32 = -25308;
+
+    pub fn write(target: &str, key: &str) -> Result<()> {
+        // If the search fails, saving still works: it then updates the item that is there.
+        let replaces = matches!(exists(target), Ok(true));
+        save(replaces, || keychain::delete(SERVICE, target), || keychain::set(SERVICE, target, key.as_bytes()))
+    }
+
+    /// Saves a key with `add`, after taking the one it `replaces` away with `delete`.
+    ///
+    /// `add` alone would update the existing item. That changes the secret but not the list of apps
+    /// that may read it, so a key saved by an earlier, differently signed build would go on belonging
+    /// to that build, and macOS would go on asking the user about this one.
+    ///
+    /// The old key isn't put back if `add` fails: that would mean reading it first, for which macOS
+    /// may have to ask, and the user is replacing it anyway.
+    pub(super) fn save(
+        replaces: bool,
+        delete: impl FnOnce() -> sauron_mac::Result<()>,
+        add: impl FnOnce() -> sauron_mac::Result<()>,
+    ) -> Result<()> {
+        const SAVE: &str = "Couldn't save the API key to the Keychain";
+        if !replaces {
+            return add().map_err(|e| failed(SAVE, &e));
+        }
+        delete().map_err(|e| failed(SAVE, &e))?;
+        add()
+            .map_err(|e| failed("The old API key was removed from the Keychain, but the new one couldn't be saved", &e))
+    }
+
+    pub fn read(target: &str) -> Result<Option<String>> {
+        let stored =
+            keychain::get(SERVICE, target).map_err(|e| failed("Couldn't read the API key from the Keychain", &e))?;
+        let Some(mut blob) = stored else { return Ok(None) };
+        let key = key_from_blob(&blob);
+        blob.fill(0);
+        key
+    }
+
+    pub fn delete(target: &str) -> Result<()> {
+        keychain::delete(SERVICE, target).map_err(|e| failed("Couldn't remove the API key from the Keychain", &e))
+    }
+
+    /// Asks for the item's attributes only. macOS guards the secret, not the attributes, so this
+    /// decrypts nothing and shows no dialog, whichever app saved the key.
+    pub fn exists(target: &str) -> Result<bool> {
+        let found = ItemSearchOptions::new()
+            .class(ItemClass::generic_password())
+            .service(SERVICE)
+            .account(target)
+            .load_attributes(true)
+            .search();
+        match found {
+            Ok(items) => Ok(!items.is_empty()),
+            Err(e) if e.code() == NOT_FOUND => Ok(false),
+            Err(e) => {
+                let e = sauron_mac::Error::Os(e.code(), "searching the Keychain");
+                Err(failed("Couldn't look for the API key in the Keychain", &e))
+            }
+        }
+    }
+
+    /// `what` failed, with advice for the cases the user can do something about.
+    pub(super) fn failed(what: &str, e: &sauron_mac::Error) -> Error {
+        Error::Secrets(match e {
+            sauron_mac::Error::Os(CANCELLED | DENIED, _) => format!(
+                "{what}: access wasn't allowed. Try again and choose Always Allow, or remove the key in \
+                 Settings → AI and add it again."
+            ),
+            sauron_mac::Error::Os(LOCKED, _) => {
+                format!("{what}: it is locked. Unlock it in Keychain Access and try again.")
+            }
+            e => format!("{what}: {e}"),
+        })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
 mod imp {
     use crate::error::{Error, Result};
 
     fn unsupported<T>() -> Result<T> {
-        Err(Error::Secrets("Credential storage is only available on Windows.".into()))
+        Err(Error::Secrets("Credential storage is only available on Windows and macOS.".into()))
     }
 
     pub fn write(_target: &str, _key: &str) -> Result<()> {
@@ -176,6 +298,10 @@ mod imp {
     }
 
     pub fn delete(_target: &str) -> Result<()> {
+        unsupported()
+    }
+
+    pub fn exists(_target: &str) -> Result<bool> {
         unsupported()
     }
 }
@@ -192,7 +318,7 @@ mod tests {
 
     #[test]
     fn validation_happens_before_touching_the_vault() {
-        // These all fail before any Credential Manager call.
+        // These all fail before any call to Credential Manager or the Keychain.
         assert!(matches!(set_key("", "k"), Err(Error::Secrets(_))));
         assert!(matches!(set_key("x", "   "), Err(Error::Secrets(_))));
         assert!(matches!(set_key("x", &"k".repeat(MAX_BLOB + 1)), Err(Error::Secrets(_))));
@@ -209,12 +335,76 @@ mod tests {
         assert_eq!(decode_blob(&[0xff, 0xfe, 0x00]), None);
     }
 
-    /// Writes to the REAL Windows Credential Manager (target `Sauron/ai/__sauron_ai_selftest__`),
-    /// then deletes the entry. Run manually:
-    /// `cargo test --manifest-path crates/ai/Cargo.toml -- --ignored credential_manager_round_trip`
     #[test]
-    #[ignore = "writes to the real Windows Credential Manager"]
-    fn credential_manager_round_trip() {
+    fn stored_blobs_become_keys() {
+        assert_eq!(key_from_blob(b" sk-ant-123\n").unwrap().as_deref(), Some("sk-ant-123"));
+        assert_eq!(key_from_blob(b"").unwrap(), None);
+        assert_eq!(key_from_blob(b"  \n").unwrap(), None);
+        let err = key_from_blob(&[0xff, 0xfe, 0x00]).unwrap_err();
+        assert!(matches!(err, Error::Secrets(ref m) if m.contains("isn't valid text")), "{err:?}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_failures_say_what_to_do() {
+        let message = |status| imp::failed("Couldn't read it", &sauron_mac::Error::Os(status, "reading")).to_string();
+        for refused in [-128, -25293] {
+            assert!(message(refused).contains("Always Allow"), "{}", message(refused));
+        }
+        assert!(message(-25308).contains("locked"), "{}", message(-25308));
+        assert_eq!(message(-50), "Couldn't read it: reading failed (error -50)");
+    }
+
+    /// The steps only, with stand-ins for the Keychain.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn replacing_a_key_makes_a_new_keychain_item() {
+        use std::cell::RefCell;
+        let run = |replaces, delete: sauron_mac::Result<()>, add: sauron_mac::Result<()>| {
+            let steps = RefCell::new(Vec::new());
+            let result = imp::save(
+                replaces,
+                || {
+                    steps.borrow_mut().push("delete");
+                    delete
+                },
+                || {
+                    steps.borrow_mut().push("add");
+                    add
+                },
+            );
+            (steps.into_inner(), result.map_err(|e| e.to_string()))
+        };
+        let locked = || Err(sauron_mac::Error::Os(-25308, "using the Keychain"));
+
+        assert_eq!(run(false, Ok(()), Ok(())), (vec!["add"], Ok(())));
+        assert_eq!(run(true, Ok(()), Ok(())), (vec!["delete", "add"], Ok(())));
+
+        // The old key stays if it can't be removed, and the user is told when it is gone.
+        let (steps, result) = run(true, locked(), Ok(()));
+        assert_eq!(steps, ["delete"]);
+        assert!(result.unwrap_err().starts_with("Couldn't save the API key to the Keychain: it is locked"));
+        let (steps, result) = run(true, Ok(()), locked());
+        assert_eq!(steps, ["delete", "add"]);
+        assert!(result.unwrap_err().starts_with("The old API key was removed"));
+        assert!(run(false, Ok(()), locked()).1.unwrap_err().starts_with("Couldn't save the API key"));
+    }
+
+    /// Only looks for an item nobody has: nothing is written or decrypted, and macOS doesn't ask.
+    /// It shows that the Keychain accepts the attribute search (a malformed one is an error).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn looking_for_a_missing_key_is_not_an_error() {
+        assert_eq!(imp::exists(&target_name("__sauron_ai_no_such_provider__")), Ok(false));
+        assert!(!has_key("__sauron_ai_no_such_provider__"));
+    }
+
+    /// Writes to the REAL Windows Credential Manager or login keychain (`Sauron/ai/__sauron_ai_selftest__`),
+    /// then deletes the entry. Run manually:
+    /// `cargo test --manifest-path crates/ai/Cargo.toml -- --ignored credential_store_round_trip`
+    #[test]
+    #[ignore = "writes to (and cleans up) the real Windows Credential Manager or login keychain"]
+    fn credential_store_round_trip() {
         let id = "__sauron_ai_selftest__";
         delete_key(id).unwrap();
         assert_eq!(get_key(id).unwrap(), None);

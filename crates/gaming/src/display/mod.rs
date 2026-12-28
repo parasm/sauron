@@ -1,70 +1,78 @@
-//! Monitors, hardware brightness, software tint and Night Light.
+//! Monitors, hardware brightness, software tint, and the system's own night mode.
 //!
-//! * [`monitors`] enumerates displays with friendly names and probes which brightness
-//!   path each supports (WMI for laptop panels, DDC/CI for external monitors).
-//!   **Worker thread**: the probes take 50–200 ms per monitor.
+//! * [`monitors`] enumerates displays with friendly names and probes how the brightness of each
+//!   can be set. **Worker thread**: on Windows the probes take 50–200 ms per monitor.
 //! * [`brightness`] / [`set_brightness`] / [`set_all_brightness`] — hardware backlight,
 //!   0..=100. **Worker thread.**
 //! * [`apply_tint`] / [`reset_tint`] — software dimming + warm tint via gamma ramps; works on
-//!   every monitor and is fast enough for the UI thread. See [`gamma`](self) docs on
-//!   `Tint` for the limits (minimum brightness, resets on mode change / exit).
+//!   every monitor and is fast enough for the UI thread. See [`Tint`] and [`apply_tint_with`]
+//!   for the limits (minimum brightness, resets on mode change / exit).
 //! * [`night_light_enabled`] — read-only check of Windows' own Night Light;
-//!   [`open_night_light_settings`] opens its Settings page.
+//!   [`open_night_light_settings`] opens its Settings page, or that of macOS' Night Shift.
+//!
+//! ## Hardware brightness
+//! | | built-in panel | external monitor |
+//! |---|---|---|
+//! | Windows | WMI (`supports_wmi`) | DDC/CI (`supports_ddc`) |
+//! | macOS | DisplayServices (`supports_wmi`) | Apple displays like the built-in panel; others are [`Error::Unsupported`] |
+//!
+//! DisplayServices is the private framework behind the brightness keys. It is looked up at run
+//! time; should it be missing, every display is `Unsupported`. DDC/CI on a Mac would mean talking
+//! to the monitor's I²C bus through private driver interfaces that differ between Apple silicon
+//! and Intel and between connectors, so it is left out. [`apply_tint`] dims those monitors.
 
-mod ddc;
 mod gamma;
-mod wmi;
+#[cfg(target_os = "macos")]
+mod mac;
+mod percent;
+#[cfg(windows)]
+mod win;
 
-use core::ffi::c_void;
+#[cfg(target_os = "macos")]
+use mac as os;
+#[cfg(windows)]
+use win as os;
 
-use windows::Win32::Devices::Display::{
-    DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
-    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-    DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS,
-    QueryDisplayConfig,
-};
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Gdi::{
-    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_BINARY, RegGetValueW};
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::{EDD_GET_DEVICE_INTERFACE_NAME, MONITORINFOF_PRIMARY, SW_SHOWNORMAL};
-use windows::core::{BOOL, PCWSTR, w};
-
-use crate::sys::{from_wide, wide};
 use crate::{Error, Result};
 
-pub use ddc::{percent_to_raw, scale_to_percent};
+#[cfg(windows)]
+pub use gamma::GAMMA_RANGE_REGISTRY_KEY;
 pub use gamma::{
-    GAMMA_RANGE_REGISTRY_KEY, GammaRamp, MAX_TEMPERATURE_K, MIN_BRIGHTNESS, MIN_TEMPERATURE_K, SAFE_MIN_BRIGHTNESS, Tint,
-    apply_tint, apply_tint_with, build_ramp, current_tint, kelvin_to_rgb, original_ramps, original_ramps_captured, read_ramp,
+    GammaRamp, MAX_TEMPERATURE_K, MIN_BRIGHTNESS, MIN_TEMPERATURE_K, SAFE_MIN_BRIGHTNESS, Tint, apply_tint,
+    apply_tint_with, build_ramp, current_tint, kelvin_to_rgb, original_ramps, original_ramps_captured, read_ramp,
     reset_tint,
 };
-pub use wmi::escape_wql;
+pub use percent::{percent_to_raw, scale_to_percent};
+#[cfg(windows)]
+pub use win::escape_wql;
 
 /// One active display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MonitorInfo {
-    /// GDI device name, `\\.\DISPLAY1`; stable for the session, used for gamma ramps.
+    /// The display's name for this crate, used for gamma ramps; stable for the session.
+    /// Windows: the GDI device name, `\\.\DISPLAY1`. macOS: its number and model,
+    /// `display-2-10ac-d0e4-1f2e3d`.
     pub id: String,
-    /// Friendly name from the EDID via `QueryDisplayConfig` ("DELL U2720Q"), falling back to
-    /// `EnumDisplayDevices` ("Generic PnP Monitor") and then to `id`.
+    /// Friendly name. Windows: from the EDID via `QueryDisplayConfig` ("DELL U2720Q"), falling
+    /// back to `EnumDisplayDevices` ("Generic PnP Monitor") and then to `id`. macOS: as in System
+    /// Settings ("Built-in Retina Display").
     pub name: String,
-    /// `HMONITOR` as `isize`.
+    /// `HMONITOR` as `isize`; on macOS the `CGDirectDisplayID`.
     pub hmonitor: isize,
     /// The primary display.
     pub is_primary: bool,
-    /// DDC/CI brightness answered when probed (external monitors).
+    /// DDC/CI brightness answered when probed (external monitors). Always `false` on macOS.
     pub supports_ddc: bool,
-    /// A `WmiMonitorBrightness` instance matches this display (laptop panels).
+    /// The system itself can set the brightness. Windows: a `WmiMonitorBrightness` instance
+    /// matches this display (laptop panels). macOS: DisplayServices controls it (built-in panels
+    /// and Apple's external displays).
     pub supports_wmi: bool,
-    /// Built-in panel according to the connector type (internal / embedded DisplayPort / UDI).
+    /// Built-in panel (on Windows according to the connector type: internal / embedded
+    /// DisplayPort / UDI).
     pub is_internal: bool,
-    /// PnP device interface path (`\\?\DISPLAY#DELA0F1#...#{guid}`), if known.
+    /// PnP device interface path (`\\?\DISPLAY#DELA0F1#...#{guid}`), if known. `None` on macOS.
     pub device_path: Option<String>,
-    /// The WMI `InstanceName` driving [`brightness`] when `supports_wmi`.
+    /// The WMI `InstanceName` driving [`brightness`] when `supports_wmi`. `None` on macOS.
     pub wmi_instance: Option<String>,
 }
 
@@ -72,8 +80,10 @@ pub struct MonitorInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Probe {
     /// Try `GetMonitorBrightness` on each monitor (50–200 ms each; fails fast without DDC/CI).
+    /// Ignored on macOS.
     pub ddc: bool,
-    /// Query `WmiMonitorBrightness` once (10–50 ms).
+    /// Ask the system. Windows: query `WmiMonitorBrightness` once (10–50 ms). macOS: ask
+    /// DisplayServices about each display (well under a millisecond).
     pub wmi: bool,
 }
 
@@ -84,121 +94,19 @@ impl Probe {
     pub const NONE: Probe = Probe { ddc: false, wmi: false };
 }
 
-struct GdiMonitor {
-    hmonitor: isize,
-    device: String,
-    primary: bool,
-}
-
-extern "system" fn monitor_enum_proc(hmon: HMONITOR, _hdc: HDC, _rect: *mut RECT, lparam: LPARAM) -> BOOL {
-    // SAFETY: lparam is the `&mut Vec<GdiMonitor>` passed by `gdi_monitors`.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<GdiMonitor>) };
-    let mut mi = MONITORINFOEXW::default();
-    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    if unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) }.as_bool() {
-        out.push(GdiMonitor {
-            hmonitor: hmon.0 as isize,
-            device: from_wide(&mi.szDevice),
-            primary: mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-        });
-    }
-    BOOL::from(true)
-}
-
-fn gdi_monitors() -> Vec<GdiMonitor> {
-    let mut out: Vec<GdiMonitor> = Vec::new();
-    let _ = unsafe { EnumDisplayMonitors(None, None, Some(monitor_enum_proc), LPARAM(&mut out as *mut Vec<GdiMonitor> as isize)) };
-    out
-}
-
-/// GDI device names (`\\.\DISPLAY1`, …) of all active displays, ~0.1 ms.
+/// The [`MonitorInfo::id`]s of all active displays (~0.1 ms), mirrored ones included.
 pub fn display_device_names() -> Vec<String> {
-    gdi_monitors().into_iter().map(|m| m.device).collect()
+    os::display_device_names()
 }
 
-struct Target {
-    gdi_name: String,
-    friendly: String,
-    device_path: String,
-    internal: bool,
-}
-
-fn display_config_targets() -> Vec<Target> {
-    let mut targets = Vec::new();
-    let (mut paths, mut modes): (Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>);
-    let mut attempts = 0;
-    loop {
-        let (mut np, mut nm) = (0u32, 0u32);
-        if unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) } != ERROR_SUCCESS {
-            return targets;
-        }
-        paths = (0..np).map(|_| DISPLAYCONFIG_PATH_INFO::default()).collect();
-        modes = (0..nm).map(|_| DISPLAYCONFIG_MODE_INFO::default()).collect();
-        let err = unsafe { QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) };
-        if err == ERROR_SUCCESS {
-            paths.truncate(np as usize);
-            break;
-        }
-        attempts += 1;
-        if err != ERROR_INSUFFICIENT_BUFFER || attempts > 3 {
-            return targets;
-        }
-    }
-    for path in &paths {
-        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                size: size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                adapterId: path.sourceInfo.adapterId,
-                id: path.sourceInfo.id,
-            },
-            ..Default::default()
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } != 0 {
-            continue;
-        }
-        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
-            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-                size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
-                adapterId: path.targetInfo.adapterId,
-                id: path.targetInfo.id,
-            },
-            ..Default::default()
-        };
-        if unsafe { DisplayConfigGetDeviceInfo(&mut target.header) } != 0 {
-            continue;
-        }
-        let tech = target.outputTechnology;
-        targets.push(Target {
-            gdi_name: from_wide(&source.viewGdiDeviceName),
-            friendly: from_wide(&target.monitorFriendlyDeviceName),
-            device_path: from_wide(&target.monitorDevicePath),
-            internal: tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-                || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
-                || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
-        });
-    }
-    targets
-}
-
-/// `EnumDisplayDevices(adapter, 0)`: the first monitor on the adapter → (description, interface path).
-fn enum_display_device(adapter: &str) -> Option<(String, String)> {
-    let name = wide(adapter);
-    let mut dd = DISPLAY_DEVICEW { cb: size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
-    unsafe { EnumDisplayDevicesW(PCWSTR(name.as_ptr()), 0, &mut dd, EDD_GET_DEVICE_INTERFACE_NAME) }
-        .as_bool()
-        .then(|| (from_wide(&dd.DeviceString), from_wide(&dd.DeviceID)))
-}
-
-/// `\\?\DISPLAY#LGD0563#4&2b3d4e5f&0&UID265988#{guid}` → `display\lgd0563\4&2b3d4e5f&0&uid265988`.
+/// Windows device paths: `\\?\DISPLAY#LGD0563#4&2b3d4e5f&0&UID265988#{guid}` → `display\lgd0563\4&2b3d4e5f&0&uid265988`.
 pub fn normalize_device_path(path: &str) -> String {
     let p = path.trim().trim_start_matches(r"\\?\").trim_start_matches(r"\\.\");
     let p = p.split("#{").next().unwrap_or(p);
     p.replace('#', "\\").to_lowercase()
 }
 
-/// `DISPLAY\LGD0563\4&2b3d4e5f&0&UID265988_0` → `display\lgd0563\4&2b3d4e5f&0&uid265988`.
+/// WMI instance names: `DISPLAY\LGD0563\4&2b3d4e5f&0&UID265988_0` → `display\lgd0563\4&2b3d4e5f&0&uid265988`.
 pub fn normalize_wmi_instance(instance: &str) -> String {
     let s = instance.trim();
     let s = match s.rsplit_once('_') {
@@ -208,85 +116,36 @@ pub fn normalize_wmi_instance(instance: &str) -> String {
     s.to_lowercase()
 }
 
-/// Enumerates displays and probes both brightness back-ends. **Worker thread**:
-/// 50–200 ms per external monitor for the DDC/CI probe plus 10–50 ms for WMI.
+/// Enumerates displays and probes both brightness back-ends. **Worker thread**: on Windows
+/// 50–200 ms per external monitor for the DDC/CI probe plus 10–50 ms for WMI; on macOS a few
+/// milliseconds, or up to 0.2 s while the main thread is busy.
 pub fn monitors() -> Vec<MonitorInfo> {
     monitors_with(Probe::ALL)
 }
 
 /// Enumerates displays, probing only the requested back-ends. With [`Probe::NONE`] it is
-/// ~1 ms and [`brightness`] will still *try* DDC/CI on demand.
+/// ~1 ms and [`brightness`] will still *try* on demand.
 pub fn monitors_with(probe: Probe) -> Vec<MonitorInfo> {
-    let gdi = gdi_monitors();
-    let targets = display_config_targets();
-    let wmi_instances: Vec<String> = if probe.wmi {
-        match wmi::brightness_instances() {
-            Ok(list) => list.into_iter().map(|(name, _)| name).collect(),
-            Err(e) => {
-                log::debug!("WMI brightness unavailable: {e}");
-                Vec::new()
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    let mut out = Vec::with_capacity(gdi.len());
-    for g in gdi {
-        let target = targets.iter().find(|t| t.gdi_name.eq_ignore_ascii_case(&g.device));
-        let fallback = enum_display_device(&g.device);
-        let (mut name, device_path, is_internal) = match target {
-            Some(t) => (t.friendly.clone(), Some(t.device_path.clone()), t.internal),
-            None => (String::new(), fallback.as_ref().map(|(_, path)| path.clone()), false),
-        };
-        if name.trim().is_empty() {
-            name = fallback.as_ref().map(|(desc, _)| desc.clone()).unwrap_or_default();
-        }
-        if name.trim().is_empty() {
-            name = g.device.clone();
-        }
-        let device_path = device_path.filter(|p| !p.is_empty());
-        let wmi_instance = device_path
-            .as_deref()
-            .map(normalize_device_path)
-            .and_then(|norm| wmi_instances.iter().find(|i| normalize_wmi_instance(i) == norm).cloned())
-            .or_else(|| (is_internal && wmi_instances.len() == 1).then(|| wmi_instances[0].clone()));
-        let supports_wmi = wmi_instance.is_some();
-        let supports_ddc = probe.ddc && !supports_wmi && ddc::brightness(g.hmonitor).is_ok();
-        out.push(MonitorInfo {
-            id: g.device,
-            name,
-            hmonitor: g.hmonitor,
-            is_primary: g.primary,
-            supports_ddc,
-            supports_wmi,
-            is_internal,
-            device_path,
-            wmi_instance,
-        });
-    }
-    out
+    os::monitors_with(probe)
 }
 
-/// Hardware brightness 0..=100: WMI when `supports_wmi`, otherwise DDC/CI (attempted even if
-/// it was not probed). **Worker thread** (50–200 ms for DDC/CI).
+/// Hardware brightness 0..=100. Windows: WMI when `supports_wmi`, otherwise DDC/CI (attempted
+/// even if it was not probed). macOS: DisplayServices, `Err(Unsupported)` for monitors it doesn't
+/// control. **Worker thread** (50–200 ms for DDC/CI).
 pub fn brightness(monitor: &MonitorInfo) -> Result<u32> {
-    if let Some(instance) = monitor.wmi_instance.as_deref().filter(|_| monitor.supports_wmi) {
-        return wmi::brightness(instance);
-    }
-    ddc::brightness(monitor.hmonitor)
+    os::brightness(monitor)
 }
 
 /// Sets the hardware brightness (0..=100; `Err(OutOfRange)` above 100 without touching the
-/// monitor). Same back-end choice as [`brightness`]. **Worker thread.**
+/// monitor). Same back-end choice as [`brightness`]. On macOS levels below 6 count as 6 (one step
+/// of the brightness keys), because 0 switches the backlight off. A lower level that
+/// [`brightness`] has returned for the display is set exactly, so that it can be put back.
+/// **Worker thread.**
 pub fn set_brightness(monitor: &MonitorInfo, level: u32) -> Result<()> {
     if level > 100 {
         return Err(Error::OutOfRange("brightness must be 0..=100"));
     }
-    if let Some(instance) = monitor.wmi_instance.as_deref().filter(|_| monitor.supports_wmi) {
-        return wmi::set_brightness(instance, level);
-    }
-    ddc::set_brightness(monitor.hmonitor, level)
+    os::set_brightness(monitor, level)
 }
 
 /// [`set_brightness`] on every monitor from [`monitors`]; one `(id, result)` per monitor.
@@ -302,16 +161,20 @@ pub fn set_all_brightness(level: u32) -> Vec<(String, Result<()>)> {
 }
 
 /// Lists the WMI brightness instances (`InstanceName`, current level) for diagnostics.
-/// **Worker thread.**
+/// `Err(Unsupported)` on macOS. **Worker thread.**
 pub fn wmi_brightness_instances() -> Result<Vec<(String, u32)>> {
-    wmi::brightness_instances()
+    os::wmi_brightness_instances()
 }
 
-/// The CloudStore blob that holds the Night Light on/off state (relative to `HKCU`).
+/// The CloudStore blob that holds the Night Light on/off state (Windows, relative to `HKCU`).
 pub const NIGHT_LIGHT_STATE_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\CloudStore\Store\DefaultAccount\Current\default$windows.data.bluelightreduction.bluelightreductionstate\windows.data.bluelightreduction.bluelightreductionstate";
 
-/// The Settings deep link for Night Light.
-pub const NIGHT_LIGHT_SETTINGS_URI: &str = "ms-settings:nightlight";
+/// The Settings deep link for Night Light, or for Night Shift on macOS.
+pub const NIGHT_LIGHT_SETTINGS_URI: &str = if cfg!(windows) {
+    "ms-settings:nightlight"
+} else {
+    "x-apple.systempreferences:com.apple.Displays-Settings.extension?nightShiftSection"
+};
 
 /// Decodes the `Data` blob of [`NIGHT_LIGHT_STATE_KEY`]. Heuristic from the community
 /// (there is no public API): the blob is a serialised CloudStore record whose byte 18 is
@@ -329,36 +192,24 @@ pub fn parse_night_light_state(data: &[u8]) -> Option<bool> {
 /// `None` when the value is missing (Night Light never configured, or an unknown layout).
 /// Toggling it through the blob is unreliable, so Sauron offers [`open_night_light_settings`]
 /// and its own [`apply_tint`] instead.
+///
+/// Always `None` on macOS: there is no public way to ask whether Night Shift is on.
 pub fn night_light_enabled() -> Option<bool> {
-    let key = wide(NIGHT_LIGHT_STATE_KEY);
-    let mut buf = [0u8; 4096];
-    let mut size = buf.len() as u32;
-    let err = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key.as_ptr()),
-            w!("Data"),
-            RRF_RT_REG_BINARY,
-            None,
-            Some(buf.as_mut_ptr() as *mut c_void),
-            Some(&mut size),
-        )
-    };
-    if err != ERROR_SUCCESS {
-        return None;
-    }
-    parse_night_light_state(&buf[..size as usize])
+    os::night_light_enabled()
 }
 
-/// Opens Settings → System → Display → Night light (`ms-settings:nightlight`).
+/// Opens Settings → System → Display → Night light, or System Settings → Displays → Night Shift
+/// on macOS ([`NIGHT_LIGHT_SETTINGS_URI`]).
 pub fn open_night_light_settings() -> Result<()> {
-    let h = unsafe { ShellExecuteW(None::<HWND>, w!("open"), w!("ms-settings:nightlight"), None, None, SW_SHOWNORMAL) };
-    if h.0 as isize > 32 { Ok(()) } else { Err(Error::Win32(windows::core::Error::from_thread())) }
+    os::open_night_light_settings()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How every [`MonitorInfo::id`] starts.
+    const DEVICE_PREFIX: &str = if cfg!(windows) { r"\\.\DISPLAY" } else { "display-" };
 
     fn fake_monitor() -> MonitorInfo {
         MonitorInfo {
@@ -424,7 +275,7 @@ mod tests {
         let elapsed = t.elapsed();
         assert!(!mons.is_empty(), "no monitors");
         assert_eq!(mons.iter().filter(|m| m.is_primary).count(), 1, "exactly one primary");
-        assert!(mons.iter().all(|m| m.id.starts_with(r"\\.\DISPLAY") && !m.name.is_empty() && m.hmonitor != 0));
+        assert!(mons.iter().all(|m| m.id.starts_with(DEVICE_PREFIX) && !m.name.is_empty() && m.hmonitor != 0));
         assert!(mons.iter().all(|m| !m.supports_ddc && !m.supports_wmi));
         println!(
             "{} monitor(s) in {:.2} ms: {:?}",

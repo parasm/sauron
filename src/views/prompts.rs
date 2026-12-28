@@ -1,5 +1,8 @@
 //! Small input prompts built on the view framework (the search bar is the text field).
 
+use crate::hotkey::spelled;
+use crate::platform::wording::{self, per_os};
+
 use super::{AppCmd, KeyCapture, Outcome, Row, RowIcon, View, ViewAction, ViewCtx};
 
 /// "Set Alias…" for any root item. Aliases: lowercase letters, digits, spaces.
@@ -109,13 +112,13 @@ impl View for HotkeyPrompt {
     fn update(&mut self, _ctx: &ViewCtx, _query: &str) {
         let tile = egui::Color32::from_rgb(0x3d, 0x5a, 0x74);
         let mut rows = Vec::new();
-        let mut r = Row::new(self.message.clone().unwrap_or_else(|| "Press the keys you want, e.g. Ctrl+Alt+K".into()));
+        let mut r = Row::new(self.message.clone().unwrap_or_else(|| wording::keys("Press the keys you want, e.g. Ctrl+Alt+K")));
         r.subtitle = "Esc cancels".into();
         r.icon = RowIcon::Glyph("⌨".into(), tile);
         rows.push(r);
         if let Some(cur) = &self.current {
-            let mut r = Row::new(format!("Current: {cur}"));
-            r.subtitle = "Backspace removes it".into();
+            let mut r = Row::new(format!("Current: {}", spelled(cur)));
+            r.subtitle = per_os!(win: "Backspace removes it", mac: "Delete removes it").into();
             r.icon = RowIcon::Glyph("✕".into(), tile);
             rows.push(r);
         }
@@ -145,7 +148,7 @@ impl View for HotkeyPrompt {
             KeyCapture::Clear if self.current.is_some() => Outcome::App(AppCmd::SetItemHotkey { item, title, keys: None }),
             KeyCapture::Clear => Outcome::Stay,
             KeyCapture::Invalid => {
-                self.message = Some("Add Ctrl, Alt or Shift (F-keys work alone)".into());
+                self.message = Some(format!("Add {} (F-keys work alone)", wording::MODIFIER_NAMES));
                 Outcome::Stay
             }
         }

@@ -2,7 +2,7 @@
 //! recent-files worker; exposes non-blocking queries.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -10,12 +10,13 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
 use notify::{Config as NotifyConfig, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 
 use crate::cache;
-use crate::config::{FileIndexConfig, path_key};
+use crate::config::FileIndexConfig;
+use crate::names::{name_key, path_key};
 use crate::search::{self, FileHit};
-use crate::store::{Node, Store, locate_in};
+use crate::store::{Node, Store, locate_in, rel_components};
+use crate::sys::recent::{RecentThread, read_recent_until};
 use crate::walk::{Collector, Item, WalkProgress, WalkSettings, full_scan, list_dir, walk_subtree};
 
 /// Snapshot of the indexer state.
@@ -33,13 +34,41 @@ pub struct IndexStatus {
     /// Last error worth showing (watcher failure, unreadable root...). Cleared by a
     /// successful scan.
     pub error: Option<String>,
+    /// macOS: folders below the roots that are indexed as entries but not opened, because macOS
+    /// guards them. Always empty on Windows. Known once a scan has started.
+    pub locked: Vec<LockedFolder>,
+}
+
+/// A folder whose contents aren't searched because macOS guards it, see [`IndexStatus::locked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LockedFolder {
+    pub path: PathBuf,
+    pub reason: LockReason,
+}
+
+/// Why a [`LockedFolder`] isn't searched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockReason {
+    /// Opening it could make macOS ask the user, and
+    /// [`FileIndexConfig::protected_folders`] doesn't allow that yet.
+    NotAsked,
+    /// The folder didn't open in time, most likely because macOS is showing its question right now
+    /// (or it is on a network disk that doesn't respond). A new scan starts when that is over.
+    Waiting,
+    /// The user has said no, or the folder belongs to somebody else. macOS doesn't ask twice; the
+    /// user can change their mind in System Settings → Privacy & Security → Files & Folders.
+    Denied,
 }
 
 enum Cmd {
     Rescan,
     SetConfig(FileIndexConfig),
     Changed(Vec<PathBuf>),
-    Overflow,
+    /// Changes were lost, below these folders if there are any.
+    Overflow(Vec<PathBuf>),
+    /// A root was moved, deleted or unmounted; the watcher may be blind now.
+    #[cfg(target_os = "macos")]
+    RootChanged,
     WatchError(String),
     Shutdown,
 }
@@ -58,6 +87,10 @@ const DEBOUNCE_MAX: Duration = Duration::from_secs(2);
 /// Upper bound on entries added from one newly created directory (anything bigger is
 /// picked up by the next full scan).
 const SUBTREE_LIMIT: usize = 250_000;
+/// How long macOS may collect events before it passes them on. The home folder includes `~/Library`,
+/// where something is written all the time; without this, each write would wake Sauron up.
+#[cfg(target_os = "macos")]
+const FSEVENTS_LATENCY: Duration = Duration::from_secs(1);
 
 struct RecentCache {
     hits: Arc<Vec<FileHit>>,
@@ -69,6 +102,9 @@ struct RecentCache {
 struct Shared {
     store: RwLock<Store>,
     config: Mutex<FileIndexConfig>,
+    /// The normalised roots of `config`.
+    roots: Mutex<Vec<PathBuf>>,
+    locked: Mutex<Vec<LockedFolder>>,
     home: Option<PathBuf>,
     generation: AtomicU64,
     indexing: AtomicBool,
@@ -79,7 +115,7 @@ struct Shared {
     cmd_tx: Sender<Cmd>,
     recent_tx: Sender<RecentCmd>,
     recent: Mutex<RecentCache>,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -94,6 +130,27 @@ fn write<T>(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 }
 
 impl Shared {
+    fn new(config: FileIndexConfig, home: Option<PathBuf>, cmd_tx: Sender<Cmd>, recent_tx: Sender<RecentCmd>) -> Self {
+        let roots = config.normalized_roots(home.as_deref());
+        Self {
+            store: RwLock::new(Store::new(roots.clone())),
+            config: Mutex::new(config),
+            roots: Mutex::new(roots),
+            locked: Mutex::new(Vec::new()),
+            home,
+            generation: AtomicU64::new(0),
+            indexing: AtomicBool::new(false),
+            progress: AtomicUsize::new(0),
+            last_full_scan: Mutex::new(None),
+            error: Mutex::new(None),
+            scan_progress: Mutex::new(None),
+            cmd_tx,
+            recent_tx,
+            recent: Mutex::new(RecentCache { hits: Arc::new(Vec::new()), at: None, limit: 0, refreshing: false }),
+            shutdown: Arc::new(AtomicBool::new(false)),
+            threads: Mutex::new(Vec::new()),
+        }
+    }
     fn set_error(&self, msg: impl Into<String>) {
         let msg = msg.into();
         log::warn!("file index: {msg}");
@@ -117,25 +174,21 @@ impl FileIndex {
     /// Starts the indexer. Loads the cache (if `cache_dir` is set) so search works
     /// immediately, starts watching the roots, then runs a full scan in the background.
     pub fn spawn(config: FileIndexConfig) -> FileIndex {
+        Self::start(config, crate::sys::fs::home_dir())
+    }
+
+    /// [`spawn`](Self::spawn) for tests: another folder plays the part of the user's home folder, so
+    /// that a test neither depends on the real one nor asks what the user has been working on. (On
+    /// Windows recent files still come from `%APPDATA%`.)
+    #[doc(hidden)]
+    pub fn spawn_with_home(config: FileIndexConfig, home: &Path) -> FileIndex {
+        Self::start(config, Some(home.to_path_buf()))
+    }
+
+    fn start(config: FileIndexConfig, home: Option<PathBuf>) -> FileIndex {
         let (cmd_tx, cmd_rx) = channel();
         let (recent_tx, recent_rx) = channel();
-        let home = std::env::var_os("USERPROFILE").map(PathBuf::from);
-        let shared = Arc::new(Shared {
-            store: RwLock::new(Store::new(config.normalized_roots())),
-            config: Mutex::new(config),
-            home,
-            generation: AtomicU64::new(0),
-            indexing: AtomicBool::new(false),
-            progress: AtomicUsize::new(0),
-            last_full_scan: Mutex::new(None),
-            error: Mutex::new(None),
-            scan_progress: Mutex::new(None),
-            cmd_tx,
-            recent_tx,
-            recent: Mutex::new(RecentCache { hits: Arc::new(Vec::new()), at: None, limit: 0, refreshing: false }),
-            shutdown: AtomicBool::new(false),
-            threads: Mutex::new(Vec::new()),
-        });
+        let shared = Arc::new(Shared::new(config, home, cmd_tx, recent_tx));
         let mut threads = Vec::new();
         let s = shared.clone();
         match std::thread::Builder::new().name("sauron-files-index".into()).spawn(move || control_loop(s, cmd_rx)) {
@@ -160,10 +213,10 @@ impl FileIndex {
         search::search(&store, query, limit, self.shared.home.as_deref())
     }
 
-    /// Recently used files (Explorer's Recent folder), newest first. Served from a
-    /// snapshot refreshed in the background (at most every 10 s, on demand); the first
-    /// call after startup may return an empty list until the worker has resolved the
-    /// shortcuts (~50 ms).
+    /// Recently used files (Explorer's Recent folder; on macOS what Spotlight knows about the home
+    /// folder), newest first. Served from a snapshot refreshed in the background (at most every
+    /// 10 s, on demand); the first call after startup may return an empty list until the worker has
+    /// its answer (~50 ms, on macOS up to ~200 ms).
     pub fn recent(&self, limit: usize) -> Vec<FileHit> {
         let mut c = lock(&self.shared.recent);
         let stale = c.at.is_none_or(|t| t.elapsed() > RECENT_TTL) || limit > c.limit;
@@ -184,8 +237,9 @@ impl FileIndex {
             indexing,
             entries,
             last_full_scan: *lock(&self.shared.last_full_scan),
-            roots: lock(&self.shared.config).normalized_roots(),
+            roots: lock(&self.shared.roots).clone(),
             error: lock(&self.shared.error).clone(),
+            locked: lock(&self.shared.locked).clone(),
         }
     }
 
@@ -257,7 +311,7 @@ impl Pending {
                 continue;
             }
             let (Some(parent), Some(name)) = (p.parent(), p.file_name()) else { continue };
-            let name = name.to_string_lossy().to_lowercase();
+            let name = name_key(&name.to_string_lossy());
             self.dirs.entry(path_key(parent)).or_insert_with(|| (parent.to_path_buf(), HashSet::new())).1.insert(name);
             self.first.get_or_insert(now);
             self.last = Some(now);
@@ -287,28 +341,93 @@ impl Pending {
     }
 }
 
-fn start_watcher(roots: &[PathBuf], tx: Sender<Cmd>, shared: &Shared) -> Option<RecommendedWatcher> {
+/// Watches the roots. The second value is false if not all of them could be watched.
+fn start_watcher(
+    roots: &[PathBuf],
+    tx: Sender<Cmd>,
+    shared: &Shared,
+) -> (Option<RecommendedWatcher>, bool) {
+    #[cfg(target_os = "macos")]
+    let noise = Noise::new(roots, shared.home.as_deref());
     let handler = move |res: notify::Result<notify::Event>| {
+        #[cfg(target_os = "macos")]
+        let res = match res {
+            Ok(ev) if ev.info() == Some("root changed") => {
+                let _ = tx.send(Cmd::RootChanged);
+                return;
+            }
+            Ok(mut ev) if !ev.paths.is_empty() => {
+                ev.paths.retain(|p| !noise.contains(p));
+                if ev.paths.is_empty() {
+                    return;
+                }
+                Ok(ev)
+            }
+            res => res,
+        };
         let _ = match res {
-            Ok(ev) if ev.need_rescan() => tx.send(Cmd::Overflow),
+            Ok(ev) if ev.need_rescan() => tx.send(Cmd::Overflow(ev.paths)),
             Ok(ev) => tx.send(Cmd::Changed(ev.paths)),
             Err(e) => tx.send(Cmd::WatchError(e.to_string())),
         };
     };
     let cfg = NotifyConfig::default().with_event_kinds(EventKindMask::CORE);
+    #[cfg(target_os = "macos")]
+    let cfg = cfg.with_fsevent_latency(FSEVENTS_LATENCY);
     let mut w = match RecommendedWatcher::new(handler, cfg) {
         Ok(w) => w,
         Err(e) => {
             shared.set_error(format!("file watcher unavailable: {e}"));
-            return None;
+            return (None, false);
         }
     };
+    let mut complete = true;
     for r in roots {
         if let Err(e) = w.watch(r, RecursiveMode::Recursive) {
             shared.set_error(format!("cannot watch {}: {e}", r.display()));
+            complete = false;
         }
     }
-    Some(w)
+    (Some(w), complete)
+}
+
+/// Events nobody is interested in, recognised on the watcher's thread. FSEvents always reports a
+/// whole tree, and most of what happens in a home folder happens in `~/Library`, which isn't indexed.
+/// This is only about speed: events for unknown folders come to nothing anyway.
+#[cfg(target_os = "macos")]
+struct Noise {
+    library: Option<PathBuf>,
+    /// The roots inside the library.
+    except: Vec<PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Noise {
+    fn new(roots: &[PathBuf], home: Option<&Path>) -> Self {
+        let library = home.map(crate::sys::places::library);
+        let (inside, outside): (Vec<_>, Vec<_>) =
+            roots.iter().cloned().partition(|r| library.as_ref().is_some_and(|l| r.starts_with(l)));
+        Self { library: library.filter(|_| !outside.is_empty()), except: inside }
+    }
+
+    fn contains(&self, path: &Path) -> bool {
+        self.library.as_ref().is_some_and(|l| path.starts_with(l))
+            // "Something happened below `~/Library`" can mean such a root as well.
+            && !self.except.iter().any(|r| path.starts_with(r) || r.starts_with(path))
+    }
+}
+
+/// Whether a folder in which changes were lost matters to the index: its contents are indexed, or it
+/// contains a root. Without a folder, everything may have changed.
+fn matters(store: &Store, folders: &[PathBuf]) -> bool {
+    let contains_a_root = |f: &PathBuf| {
+        store.roots().iter().any(|r| rel_components(f, r).is_some())
+            // FSEvents only reports folders that have to do with a root. One that isn't below any is
+            // above one, maybe under its real name (`/private/var` for `/var`).
+            || !store.roots().iter().any(|r| rel_components(r, f).is_some())
+    };
+    let is_walked = |f: &PathBuf| matches!(store.find_path(f), Some(Node::Entry(i)) if store.entry(i).is_walked());
+    folders.is_empty() || folders.iter().any(|f| contains_a_root(f) || is_walked(f))
 }
 
 struct Control {
@@ -317,25 +436,21 @@ struct Control {
     settings: WalkSettings,
     roots: Vec<PathBuf>,
     watcher: Option<RecommendedWatcher>,
+    /// Start the watcher again before the next scan, because it doesn't see all the roots.
+    rewatch: bool,
+    #[cfg(target_os = "macos")]
+    doorman: crate::sys::access::Doorman,
     pending: Pending,
     next_scan: Option<Instant>,
     dirty_since_save: bool,
 }
 
 fn control_loop(shared: Arc<Shared>, rx: Receiver<Cmd>) {
-    let cfg = lock(&shared.config).clone();
-    let mut c = Control {
-        settings: WalkSettings::from_config(&cfg),
-        roots: cfg.normalized_roots(),
-        shared: shared.clone(),
-        cfg,
-        watcher: None,
-        pending: Pending::default(),
-        next_scan: Some(Instant::now()),
-        dirty_since_save: false,
-    };
+    #[cfg(target_os = "macos")]
+    crate::sys::fs::quiet_thread();
+    let mut c = Control::new(shared.clone());
     c.load_cache();
-    c.watcher = start_watcher(&c.roots, shared.cmd_tx.clone(), &shared);
+    c.start_watcher();
 
     loop {
         if shared.shutdown.load(Ordering::Acquire) {
@@ -359,9 +474,18 @@ fn control_loop(shared: Arc<Shared>, rx: Receiver<Cmd>) {
         match msg {
             Some(Cmd::Shutdown) => break,
             Some(Cmd::Rescan) => c.next_scan = Some(Instant::now()),
-            Some(Cmd::Overflow) => {
-                log::info!("file index: watcher buffer overflowed, scheduling rescan");
+            Some(Cmd::Overflow(folders)) => {
+                if matters(&read(&shared.store), &folders) {
+                    log::info!("file index: watcher buffer overflowed, scheduling rescan");
+                    c.pending.clear();
+                    c.next_scan = Some(Instant::now() + Duration::from_secs(2));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Some(Cmd::RootChanged) => {
+                log::info!("file index: a root was moved or deleted, scheduling rescan");
                 c.pending.clear();
+                c.rewatch = true;
                 c.next_scan = Some(Instant::now() + Duration::from_secs(2));
             }
             Some(Cmd::WatchError(e)) => shared.set_error(format!("file watcher: {e}")),
@@ -394,10 +518,57 @@ fn control_loop(shared: Arc<Shared>, rx: Receiver<Cmd>) {
 }
 
 impl Control {
+    fn new(shared: Arc<Shared>) -> Self {
+        let cfg = lock(&shared.config).clone();
+        let roots = lock(&shared.roots).clone();
+        Self {
+            settings: WalkSettings::from_config(&cfg, shared.home.clone()),
+            roots,
+            shared,
+            cfg,
+            watcher: None,
+            rewatch: false,
+            #[cfg(target_os = "macos")]
+            doorman: crate::sys::access::Doorman::new(),
+            pending: Pending::default(),
+            next_scan: Some(Instant::now()),
+            dirty_since_save: false,
+        }
+    }
+
+    /// Identifies what the current configuration indexes, for the cache.
+    fn fingerprint(&self) -> u64 {
+        self.cfg.fingerprint(self.shared.home.as_deref())
+    }
+
+    fn start_watcher(&mut self) {
+        // The old one first: FSEvents limits the number of watched paths per process.
+        self.watcher = None;
+        let (watcher, complete) = start_watcher(&self.roots, self.shared.cmd_tx.clone(), &self.shared);
+        self.watcher = watcher;
+        // On macOS a root can come back, when a disk is connected. Windows keeps its watcher.
+        self.rewatch = cfg!(target_os = "macos") && !complete;
+    }
+
+    /// Finds out which folders macOS keeps closed. Opens the ones that the user has agreed to, on
+    /// another thread, because macOS may ask the user first.
+    #[cfg(target_os = "macos")]
+    fn check_access(&mut self) {
+        let tx = self.shared.cmd_tx.clone();
+        let late = move || _ = tx.send(Cmd::Rescan);
+        let access = self.doorman.check(&self.cfg, &self.roots, self.shared.home.as_deref(), late);
+        for l in &access.locked {
+            log::debug!("file index: {} stays closed: {:?}", l.path.display(), l.reason);
+        }
+        self.settings.closed = access.locked.iter().map(|l| l.path.clone()).collect();
+        self.settings.open = access.open;
+        *lock(&self.shared.locked) = access.locked;
+    }
+
     fn load_cache(&mut self) {
         let Some(dir) = &self.cfg.cache_dir else { return };
         let t = Instant::now();
-        match cache::load(dir, self.cfg.fingerprint()) {
+        match cache::load(dir, self.fingerprint()) {
             Some((store, saved)) if store.roots() == self.roots.as_slice() => {
                 let n = store.live();
                 *write(&self.shared.store) = store;
@@ -416,9 +587,9 @@ impl Control {
         let bytes = {
             let s = read(&self.shared.store);
             if s.dead_ratio() > 0.0 {
-                cache::encode(&s.compacted(), self.cfg.fingerprint(), SystemTime::now())
+                cache::encode(&s.compacted(), self.fingerprint(), SystemTime::now())
             } else {
-                cache::encode(&s, self.cfg.fingerprint(), SystemTime::now())
+                cache::encode(&s, self.fingerprint(), SystemTime::now())
             }
         };
         match cache::write(dir, &bytes) {
@@ -431,16 +602,20 @@ impl Control {
     }
 
     fn apply_config(&mut self, new: FileIndexConfig) {
-        let new_roots = new.normalized_roots();
-        let rescan = self.cfg.needs_rescan(&new);
+        let home = self.shared.home.as_deref();
+        let new_roots = new.normalized_roots(home);
+        let rescan = self.cfg.needs_rescan(&new, home);
         let roots_changed = new_roots != self.roots;
         let interval_changed = new.rescan_interval != self.cfg.rescan_interval;
         *lock(&self.shared.config) = new.clone();
         self.cfg = new;
-        self.settings = WalkSettings::from_config(&self.cfg);
+        // The folders found closed stay closed until the scan has checked them again.
+        let WalkSettings { closed, open, .. } = std::mem::take(&mut self.settings);
+        self.settings = WalkSettings { closed, open, ..WalkSettings::from_config(&self.cfg, self.shared.home.clone()) };
         self.roots = new_roots;
+        *lock(&self.shared.roots) = self.roots.clone();
         if roots_changed {
-            self.watcher = start_watcher(&self.roots, self.shared.cmd_tx.clone(), &self.shared);
+            self.start_watcher();
             self.pending.clear();
             *write(&self.shared.store) = Store::new(self.roots.clone());
             self.shared.bump();
@@ -459,15 +634,24 @@ impl Control {
     }
 
     fn full_scan(&mut self) {
-        let shared = &self.shared;
         if self.roots.is_empty() {
-            shared.set_error("no valid roots to index");
+            self.shared.set_error("no valid roots to index");
             return;
         }
+        if self.rewatch {
+            self.start_watcher();
+        }
+        self.shared.progress.store(0, Ordering::Relaxed);
+        self.shared.indexing.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        self.check_access();
+        let shared = &self.shared;
         let progress = WalkProgress::new();
         *lock(&shared.scan_progress) = Some(progress.clone());
-        shared.progress.store(0, Ordering::Relaxed);
-        shared.indexing.store(true, Ordering::Release);
+        if shared.shutdown.load(Ordering::Acquire) {
+            // Requested before there was anything to cancel.
+            progress.cancel.store(true, Ordering::Relaxed);
+        }
         let p = shared.clone();
         let result = full_scan(&self.roots, &self.settings, progress, move |n| p.progress.store(n, Ordering::Relaxed));
         *lock(&shared.scan_progress) = None;
@@ -499,9 +683,19 @@ impl Control {
     fn apply_changes(&mut self, batch: Vec<(PathBuf, HashSet<String>)>) -> bool {
         let shared = &self.shared;
         let mut changed = false;
+        // Whether a guarded folder has appeared that the last scan didn't know about.
+        #[cfg(target_os = "macos")]
+        let mut unasked = false;
         for (parent, names) in batch {
             if shared.shutdown.load(Ordering::Relaxed) {
                 break;
+            }
+            let Some((root, _)) = locate_in(&self.roots, &parent) else { continue };
+            let root = &self.roots[root];
+            // The watcher reports changes there as well, but looking at them would open the folder,
+            // and this thread would have to wait for the user's answer.
+            if self.settings.is_closed(root, &parent) {
+                continue;
             }
             // Only react below directories we know about: anything else is ignored or
             // not indexed, and its events are noise (e.g. a build writing into target/).
@@ -509,13 +703,13 @@ impl Control {
                 let s = read(&shared.store);
                 match s.find_path(&parent) {
                     Some(n @ Node::Root(_)) => Some(n),
-                    Some(n @ Node::Entry(i)) if s.entry(i).is_dir() => Some(n),
+                    Some(n @ Node::Entry(i)) if s.entry(i).is_walked() => Some(n),
                     _ => None,
                 }
             };
             let Some(parent_node) = parent_node else { continue };
 
-            let Some(items) = list_dir(&self.settings, &parent, Some(Arc::new(names.clone()))) else {
+            let Some(items) = list_dir(&self.settings, root, &parent, Some(names.clone())) else {
                 // The directory itself is gone (or unreadable).
                 if let Node::Entry(_) = parent_node {
                     let mut s = write(&shared.store);
@@ -526,17 +720,21 @@ impl Control {
                 }
                 continue;
             };
-            let present: HashMap<String, Item> =
-                items.into_iter().map(|it| (it.path.file_name().unwrap_or_default().to_string_lossy().to_lowercase(), it)).collect();
+            #[cfg(target_os = "macos")]
+            {
+                unasked |= items.iter().any(|it| crate::sys::fs::is_unasked(it, &self.settings));
+            }
+            let present: HashMap<String, Item> = items.into_iter().map(|it| (it.key(), it)).collect();
             let mut new_dirs = Vec::new();
             {
                 let mut s = write(&shared.store);
                 for name in &names {
                     match present.get(name) {
                         Some(item) => {
-                            let was_dir = matches!(s.find_path(&item.path), Some(Node::Entry(i)) if s.entry(i).is_dir());
+                            let was_walked =
+                                matches!(s.find_path(&item.path), Some(Node::Entry(i)) if s.entry(i).is_walked());
                             changed |= s.upsert_path(&item.path, &item.meta);
-                            if item.meta.descendable() && !was_dir {
+                            if item.meta.descendable() && !was_walked {
                                 new_dirs.push(item.path.clone());
                             }
                         }
@@ -547,7 +745,11 @@ impl Control {
             }
             // New directories (created, moved in, renamed): walk them outside the lock.
             for dir in new_dirs {
-                let items = walk_subtree(&self.settings, &dir, SUBTREE_LIMIT, &shared.shutdown);
+                let items = walk_subtree(&self.settings, root, &dir, SUBTREE_LIMIT, &shared.shutdown);
+                #[cfg(target_os = "macos")]
+                {
+                    unasked |= items.iter().any(|it| crate::sys::fs::is_unasked(it, &self.settings));
+                }
                 if !items.is_empty() {
                     let mut s = write(&shared.store);
                     let mut c = Collector::new(&mut s);
@@ -561,25 +763,28 @@ impl Control {
         if changed {
             shared.bump();
         }
+        #[cfg(target_os = "macos")]
+        if unasked {
+            // The scan goes through the doorman, and `IndexStatus::locked` gets to know the folder.
+            log::info!("file index: a folder guarded by macOS has appeared, scheduling rescan");
+            self.next_scan = Some(Instant::now() + Duration::from_secs(2));
+        }
         changed
     }
 }
 
 // ---------------------------------------------------------------------------------------
-// Recent-files thread (COM STA)
+// Recent-files thread (COM STA on Windows)
 // ---------------------------------------------------------------------------------------
 
 fn recent_loop(shared: Arc<Shared>, rx: Receiver<RecentCmd>) {
-    let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    if com.is_err() {
-        log::warn!("file index: CoInitializeEx failed on recent-files thread: {com}");
-    }
+    let _prepared = RecentThread::new();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             RecentCmd::Shutdown => break,
             RecentCmd::Refresh(limit) => {
                 let t = Instant::now();
-                let hits = crate::recent::read_recent(limit, shared.home.as_deref());
+                let hits = read_recent_until(limit, shared.home.as_deref(), &shared.shutdown);
                 log::debug!("file index: {} recent files resolved in {:.1?}", hits.len(), t.elapsed());
                 let mut c = lock(&shared.recent);
                 c.hits = Arc::new(hits);
@@ -589,36 +794,168 @@ fn recent_loop(shared: Arc<Shared>, rx: Receiver<RecentCmd>) {
             }
         }
     }
-    if com.is_ok() {
-        unsafe { CoUninitialize() };
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::tests::{dir, file};
+    use crate::testutil::abs;
 
     #[test]
     fn pending_groups_by_parent_and_orders_parents_first() {
-        let roots = vec![PathBuf::from(r"C:\r")];
+        let roots = vec![abs("r")];
         let mut p = Pending::default();
         p.add(
             vec![
-                PathBuf::from(r"C:\r\a\b\c.txt"),
-                PathBuf::from(r"C:\r\A\B\D.txt"),
-                PathBuf::from(r"C:\r\a\b"),
-                PathBuf::from(r"C:\r"),       // a root itself: skipped
-                PathBuf::from(r"D:\x\y.txt"), // outside: skipped
+                abs("r/a/b/c.txt"),
+                abs("r/A/B/D.txt"),
+                abs("r/a/b"),
+                abs("r"),       // a root itself: skipped
+                abs("x/y.txt"), // outside: skipped
             ],
             &roots,
         );
         assert!(p.deadline().is_some());
         let batch = p.take();
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].0, PathBuf::from(r"C:\r\a"));
+        assert_eq!(batch[0].0, abs("r/a"));
         assert_eq!(batch[0].1, HashSet::from(["b".to_string()]));
         assert_eq!(batch[1].1, HashSet::from(["c.txt".to_string(), "d.txt".to_string()]));
         assert!(p.is_empty() && p.deadline().is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn pending_skips_other_drives() {
+        let mut p = Pending::default();
+        p.add(vec![PathBuf::from(r"D:\r\y.txt")], &[abs("r")]);
+        assert!(p.is_empty());
+    }
+
+    #[test]
+    fn lost_events_only_matter_in_indexed_folders() {
+        // The second root is in a folder that isn't indexed itself.
+        let mut s = Store::new(vec![abs("home/me"), abs("home/me/Library/Drive")]);
+        s.upsert_path(&abs("home/me/code"), &dir());
+        s.upsert_path(&abs("home/me/Documents"), &dir());
+        s.upsert_path(&abs("home/me/Documents/a.txt"), &file(1, 1));
+        s.upsert_path(&abs("home/me/Pictures"), &crate::meta::Meta { closed: true, ..dir() });
+        assert!(matters(&s, &[]), "unknown where");
+        for path in ["home/me", "home", "home/me/code", "home/me/documents", "home/me/Library", "private/home"] {
+            assert!(matters(&s, &[abs(path)]), "{path}");
+        }
+        for path in ["home/me/code/target", "home/me/Documents/a.txt", "home/me/Pictures", "home/me/Library/Caches"] {
+            assert!(!matters(&s, &[abs(path)]), "{path}");
+        }
+        assert!(matters(&s, &[abs("home/me/Pictures"), abs("home/me/code")]));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn events_in_the_library_are_noise() {
+        let home = abs("Users/me");
+        let drive = home.join("Library/Mobile Documents");
+        let noise = Noise::new(&[home.clone(), drive.clone()], Some(&home));
+        assert!(noise.contains(&home.join("Library/Caches/x")));
+        assert!(!noise.contains(&home.join("Documents/x")));
+        assert!(!noise.contains(&drive.join("com~apple~CloudDocs/x")));
+        assert!(!noise.contains(&home.join("Library")), "the drive could be meant");
+        assert!(Noise::new(std::slice::from_ref(&home), Some(&home)).contains(&home.join("Library")));
+        assert!(!Noise::new(&[home.join("Library")], Some(&home)).contains(&home.join("Library/Fonts/x")));
+        assert!(!Noise::new(&[home], None).contains(&drive));
+    }
+
+    /// The control thread's state without the thread, and without a watcher.
+    fn control(config: FileIndexConfig, home: &Path) -> Control {
+        let shared = Shared::new(config, Some(home.to_path_buf()), channel().0, channel().0);
+        Control::new(Arc::new(shared))
+    }
+
+    /// What the watcher makes of changes to these paths.
+    fn changes(c: &Control, paths: &[PathBuf]) -> Vec<(PathBuf, HashSet<String>)> {
+        let mut pending = Pending::default();
+        pending.add(paths.to_vec(), &c.roots);
+        pending.take()
+    }
+
+    fn write_file(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+    }
+
+    /// While macOS asks the user about a folder, whoever opens it has to wait for the answer.
+    #[test]
+    fn changes_in_a_closed_root_are_not_looked_at() {
+        let t = tempfile::tempdir().unwrap();
+        let (disk, other) = (t.path().join("disk"), t.path().join("other"));
+        let files = [disk.join("new.txt"), disk.join("folder/deep.txt"), other.join("new.txt")];
+        files.iter().for_each(|f| write_file(f));
+        let mut c = control(
+            FileIndexConfig { roots: vec![disk.clone(), other.clone()], ..Default::default() },
+            &t.path().join("home"),
+        );
+        c.settings.closed = vec![disk.clone()];
+        let batch = changes(&c, &[files[0].clone(), disk.join("folder"), files[2].clone()]);
+        assert_eq!(batch.len(), 2);
+        assert!(c.apply_changes(batch));
+        let found = |c: &Control, path: &Path| read(&c.shared.store).find_path(path).is_some();
+        assert!(found(&c, &files[2]), "the other root goes on");
+        assert!(!found(&c, &files[0]) && !found(&c, &disk.join("folder")));
+
+        // Once there is an answer, the same changes count.
+        c.settings.closed.clear();
+        assert!(c.apply_changes(changes(&c, &[files[0].clone(), disk.join("folder")])));
+        assert!(files.iter().all(|f| found(&c, f)));
+    }
+
+    /// Folders macOS guards can appear while the index is running. They must go through the doorman,
+    /// too, instead of being opened on the spot like any other new folder.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_guarded_folder_that_appears_is_left_to_the_doorman() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path();
+        std::fs::create_dir_all(home.join("Library/CloudStorage")).unwrap();
+        write_file(&home.join("Movies/trailer.mov"));
+        let mut c = control(FileIndexConfig { roots: vec![home.to_path_buf()], ..Default::default() }, home);
+        let found = |c: &Control, path: &str| read(&c.shared.store).find_path(&home.join(path)).is_some();
+        let locked = |c: &Control| lock(&c.shared.locked).clone();
+        let not_asked = |path: &str| LockedFolder { path: home.join(path), reason: LockReason::NotAsked };
+        c.full_scan();
+        c.next_scan = None;
+        assert_eq!(locked(&c), [not_asked("Library/CloudStorage")]);
+
+        // Without consent: the folder is listed, stays closed, and the next scan reports it.
+        write_file(&home.join("Movies/TV/episode.mp4"));
+        assert!(c.apply_changes(changes(&c, &[home.join("Movies/TV")])));
+        assert!(found(&c, "Movies/TV") && !found(&c, "Movies/TV/episode.mp4"));
+        assert!(c.next_scan.take().is_some(), "nobody would ever ask about it");
+        c.full_scan();
+        assert_eq!(locked(&c), [not_asked("Movies/TV"), not_asked("Library/CloudStorage")]);
+        assert!(!found(&c, "Movies/TV/episode.mp4"));
+        c.apply_changes(changes(&c, &[home.join("Movies/TV")]));
+        assert!(c.next_scan.is_none(), "it is known now");
+
+        // The same inside of a folder that is new itself.
+        write_file(&home.join("Music/Music/Media/song.mp3"));
+        assert!(c.apply_changes(changes(&c, &[home.join("Music")])));
+        assert!(found(&c, "Music/Music") && !found(&c, "Music/Music/Media"));
+        assert!(c.next_scan.take().is_some());
+
+        // With consent: the scan has it opened by the doorman, and its contents are indexed.
+        c.apply_config(FileIndexConfig { protected_folders: true, ..c.cfg.clone() });
+        c.watcher = None;
+        c.full_scan();
+        c.next_scan = None;
+        assert_eq!(locked(&c), []);
+        assert!(found(&c, "Movies/TV/episode.mp4") && found(&c, "Music/Music/Media/song.mp3"));
+        write_file(&home.join("Library/CloudStorage/Dropbox/plan.txt"));
+        c.apply_changes(changes(&c, &[home.join("Library/CloudStorage/Dropbox")]));
+        assert!(!found(&c, "Library/CloudStorage/Dropbox/plan.txt"));
+        assert!(c.next_scan.take().is_some());
+        c.full_scan();
+        assert!(found(&c, "Library/CloudStorage/Dropbox/plan.txt"));
     }
 
     #[test]

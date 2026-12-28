@@ -1,13 +1,14 @@
 # sauron-ai
 
 Bring-your-own-key AI for Sauron: **Quick AI** answers in the search bar, **AI Chat**, and
-**AI Commands** (saved prompts run on the selected text). Standalone crate, no async runtime,
-no UI dependency.
+**AI Commands** (saved prompts run on the selected text). Standalone crate for Windows and macOS,
+no async runtime, no UI dependency.
 
-- **Local-only.** Requests go straight from the user's PC to the provider they configured. There
+- **Local-only.** Requests go straight from the user's computer to the provider they configured. There
   is no Sauron server. Logs contain only provider ids, models, HTTP statuses, timings and token
   counts; never prompts, responses or keys.
-- **Keys in Windows Credential Manager** (`Sauron/ai/<provider id>`), never in config files.
+- **Keys in Windows Credential Manager or the macOS Keychain** (`Sauron/ai/<provider id>`), never in
+  config files.
 - **Never blocks the caller.** `AiClient::stream` returns at once; a worker thread feeds an
   `AiStream` the UI polls. `cancel()` interrupts a blocked read and closes the socket immediately.
 
@@ -40,7 +41,8 @@ pub struct ProviderConfig { id, kind, display_name, base_url: Option<String>, de
 pub fn default_providers() -> Vec<ProviderConfig>;
 impl ProviderKind { fn label(); fn default_base_url(); fn key_requirement(); fn uses_key(); fn key_url(); fn suggested_models(); }
 
-// Secrets (Windows Credential Manager, CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE)
+// Secrets (Windows Credential Manager, CRED_TYPE_GENERIC, CRED_PERSIST_LOCAL_MACHINE;
+//          macOS login keychain, generic password, service "Sauron", account = target_name)
 pub mod secrets { fn set_key(provider_id, key) -> Result<()>; fn get_key(provider_id) -> Result<Option<String>>;
                   fn delete_key(provider_id) -> Result<()>; fn has_key(provider_id) -> bool; fn target_name(provider_id) -> String; }
 
@@ -75,10 +77,10 @@ impl AiStream {
 }
 // Dropping an unfinished AiStream cancels it.
 
-// Chats: <dir>/chats/<id>.json, atomic temp+rename
+// Chats: <dir>/chats/<id>.json, atomic temp+rename; readable only by the user (0600 on macOS)
 pub struct Chat { id, title, provider_id, model, messages: Vec<Message>, created: u64, updated: u64, pinned: bool }
 impl ChatStore {
-    fn open(dir) -> Result<ChatStore>;             // dir = data dir, e.g. %APPDATA%\Sauron
+    fn open(dir) -> Result<ChatStore>;             // dir = data dir, e.g. %APPDATA%\Sauron or ~/Library/Application Support/Sauron
     fn create(provider_id, model) -> Result<Chat>; fn save(&Chat);
     fn list() -> Result<Vec<Chat>>;                // pinned first, then newest
     fn get(id); fn append(id, Message); fn update_last_assistant(id, content);
@@ -123,6 +125,23 @@ editable user command.
 - `temperature` is sent to OpenAI-style providers only; API version 2026-10-21 rejects sampling
   parameters on Anthropic. OpenAI gets `max_completion_tokens` (reasoning models reject `max_tokens`).
 
+## Keys on macOS
+
+- The app that saved a key reads it back silently. macOS asks the user before any *other* app may,
+  and a differently signed Sauron counts as another app: a build signed with a certificate stays the
+  same app across versions, an ad-hoc signed one becomes a new app with every change.
+- Saving a key again makes it belong to the build that saves it: `set_key` removes the old Keychain item
+  and adds a new one, because an updated item would keep trusting only the build that made it. If adding
+  fails after that, no key is left and the error says so; ask `has_key` again after a failed `set_key`.
+- That dialog blocks the caller until it is answered. Requests resolve the key on their worker thread,
+  so a stream waits without holding up the UI (and can be cancelled). Call `set_key`, `get_key` and
+  `delete_key` from a background thread.
+- `has_key` only looks at the item's attributes: nothing is decrypted, macOS never asks, and it takes
+  about 0.1 ms, so the UI may call it freely. "Yes" doesn't promise that this build may read the key.
+- If the user refuses, or the keychain is locked, `Error::Secrets` says what to do. Where the key is
+  optional (`OpenAiCompatible`), the request is first sent without it, since many local servers don't care;
+  if the server answers 401 or 403, the error is that same `Error::Secrets`, not "rejected the API key".
+
 ## Integrating into the app
 
 **Settings → AI.** List `client.providers()`; per provider show `display_name`, `kind.label()`,
@@ -155,32 +174,51 @@ streams `cmd.request(rendered, default_provider)`. `output` decides what to do w
 `ShowInChat` (stream into a new chat), `PasteResult` (restore focus, replace selection) or
 `CopyResult`.
 
+**On macOS**, requests to another machine on the local network (an Ollama server at home, say) need the
+user's consent since macOS 15. The app's `Info.plist` should explain why in
+`NSLocalNetworkUsageDescription`. `localhost` needs nothing.
+
+- Without the permission, macOS makes the server look switched off ("No route to host") or, for a Bonjour
+  name (`Studio.local`), makes the name look unknown. Nothing says that it was a refusal, so the error for
+  those two cases names the place in System Settings as something to check. For a host that may be anywhere
+  (`nas.fritz.box`, a public address) it says "If it is on your local network, …"; for the providers' own
+  servers it doesn't mention the permission.
+- macOS may refuse the first request at once, while its question is still on screen. This crate doesn't
+  retry by itself: the error ends with "then try again", and the next request works once the user has
+  chosen Allow.
+
 ## Testing
 
-```powershell
-$env:Path = "$HOME\.cargo\bin;" + $env:Path
-cargo test --manifest-path C:\Users\paras\sauron\crates\ai\Cargo.toml
+```sh
+cargo test --manifest-path crates/ai/Cargo.toml    # from the repository root, on Windows and macOS
+scripts/check-windows.sh ai                        # on a Mac: does the Windows build still type-check?
 ```
 
 Unit tests cover SSE parsing (both API styles, keep-alive pings, comments, `[DONE]`, CRLF/CR,
 events split across arbitrary chunk boundaries, UTF-8 split mid-character), request bodies for every
-provider, model-list parsing, error mapping, chat and command store round-trips.
+provider, model-list parsing, error mapping, chat and command store round-trips, file permissions, the
+steps of replacing a Keychain item (with stand-ins for the Keychain).
 `tests/mock_server.rs` runs the real client against a `TcpListener` on 127.0.0.1 replaying the
 fixtures slowly: streaming, `Done`/usage, HTTP error mapping, connection reset retry, cancel/drop
-closing the socket, model listing and connection tests.
+closing the socket (also while the server is silent), model listing and connection tests.
+`tests/logs.rs` checks that damaged files are logged without quoting prompts or chats.
 
-Nothing in the default run touches the network or the Credential Manager. Opt-in tests:
+Nothing in the default run touches the network beyond this computer, or reads or writes a stored key
+(on macOS one test asks the Keychain whether a made-up item exists). Opt-in tests:
 
-```powershell
-cargo test --manifest-path crates\ai\Cargo.toml -- --ignored credential_manager_round_trip  # writes/deletes Sauron/ai/__sauron_ai_selftest__
-cargo test --manifest-path crates\ai\Cargo.toml --test mock_server -- --ignored real_local_ollama  # needs `ollama serve`
-cargo test --manifest-path crates\ai\Cargo.toml --test mock_server -- --ignored real_anthropic     # paid; uses the stored anthropic key
+```sh
+cargo test --manifest-path crates/ai/Cargo.toml -- --ignored credential_store_round_trip           # writes/deletes Sauron/ai/__sauron_ai_selftest__
+cargo test --manifest-path crates/ai/Cargo.toml --test mock_server -- --ignored real_local_ollama  # needs `ollama serve`
+cargo test --manifest-path crates/ai/Cargo.toml --test mock_server -- --ignored real_anthropic     # paid; uses the stored anthropic key
 ```
 
 ## Known limitations
 
 - Text only: no images, files, tool use or extended-thinking display (thinking deltas are skipped).
-- No proxy configuration beyond ureq's defaults (system/env proxy for remote hosts, none for localhost).
+- Proxies come from the environment only (`HTTPS_PROXY`, `ALL_PROXY`, …; none for localhost). The proxy
+  in the Windows or macOS settings isn't used, and an app opened from the Finder has no such variables.
+- TLS trusts Mozilla's root certificates (bundled), not the ones added to Windows or the Keychain, so a
+  proxy that decrypts HTTPS with a company certificate is refused.
 - Anthropic `refusal` stop reasons arrive as `Done { stop_reason: Some("refusal") }`; the app should
   show a notice. Stream errors after partial text keep the text already delivered.
-- `secrets` is Windows-only (other platforms return `Error::Secrets`).
+- `secrets` works on Windows and macOS only (other platforms return `Error::Secrets`).

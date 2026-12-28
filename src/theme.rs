@@ -5,6 +5,8 @@ use std::sync::Arc;
 use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke};
 use serde::{Deserialize, Serialize};
 
+use crate::platform::wording::per_os;
+
 /// Declares every theme token once and generates:
 /// - `ThemeConfig` (hex strings, deserialised from `config.toml`)
 /// - `Palette` (parsed `Color32`s used for drawing)
@@ -191,38 +193,66 @@ pub fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
 
 pub const SEMIBOLD: &str = "semibold";
 
-/// Uses the Windows system fonts (Segoe UI) when available, keeping egui's
-/// bundled fonts as fallbacks (they carry the emoji glyphs).
+/// A system font to load: (key, file, `wght` for variable fonts).
+type SystemFont = (&'static str, &'static str, Option<f32>);
+
+/// The platform's UI font, its semibold cut, and symbol fonts to fall back on.
+#[cfg(windows)]
+const SYSTEM_FONTS: (SystemFont, SystemFont, &[SystemFont]) =
+    (("ui", "segoeui.ttf", None), ("ui_semibold", "seguisb.ttf", None), &[("symbols", "seguisym.ttf", None)]);
+#[cfg(target_os = "macos")]
+const SYSTEM_FONTS: (SystemFont, SystemFont, &[SystemFont]) = (
+    ("ui", "SFNS.ttf", Some(400.0)),
+    ("ui_semibold", "SFNS.ttf", Some(590.0)),
+    &[("symbols", "Apple Symbols.ttf", None), ("dingbats", "ZapfDingbats.ttf", None)],
+);
+
+fn system_font_dir() -> std::path::PathBuf {
+    per_os!(
+        win: std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts"),
+        mac: std::path::PathBuf::from("/System/Library/Fonts"),
+    )
+}
+
+/// Uses the system UI font (Segoe UI, or San Francisco on macOS) when available, keeping
+/// egui's bundled fonts as fallbacks (on macOS they carry the emoji glyphs).
 pub fn install_fonts(ctx: &egui::Context) {
+    ctx.set_fonts(font_definitions());
+}
+
+fn font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    let dir = std::path::PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts");
-    let mut load = |key: &str, file: &str| -> bool {
+    let dir = system_font_dir();
+    let mut load = |(key, file, weight): SystemFont| -> bool {
         match std::fs::read(dir.join(file)) {
             Ok(bytes) => {
-                fonts.font_data.insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+                let mut data = FontData::from_owned(bytes);
+                if let Some(w) = weight {
+                    data.tweak.coords.push(b"wght", w);
+                }
+                fonts.font_data.insert(key.to_owned(), Arc::new(data));
                 true
             }
             Err(_) => false,
         }
     };
-    let has_regular = load("segoe", "segoeui.ttf");
-    let has_semibold = load("segoe_semibold", "seguisb.ttf");
-    let has_symbol = load("segoe_symbol", "seguisym.ttf");
+    let (regular, bold, symbols) = SYSTEM_FONTS;
+    let has_regular = load(regular);
+    let has_semibold = load(bold);
+    let symbols: Vec<String> = symbols.iter().filter(|f| load(**f)).map(|f| f.0.to_owned()).collect();
 
     let mut proportional = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if has_regular {
-        proportional.insert(0, "segoe".into());
+        proportional.insert(0, regular.0.into());
     }
-    if has_symbol {
-        proportional.push("segoe_symbol".into());
-    }
+    proportional.extend(symbols);
     let mut semibold = proportional.clone();
     if has_semibold {
-        semibold.insert(0, "segoe_semibold".into());
+        semibold.insert(0, bold.0.into());
     }
     fonts.families.insert(FontFamily::Proportional, proportional);
     fonts.families.insert(FontFamily::Name(SEMIBOLD.into()), semibold);
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 pub fn apply_visuals(ctx: &egui::Context, p: &Palette) {
@@ -293,6 +323,19 @@ mod tests {
         assert!(import_theme("[theme]\naccent = \"not a colour\"\n").is_err());
         // Partial themes fill the rest from the default.
         assert_eq!(import_theme("[theme]\naccent = \"#ff0000\"\n").unwrap().accent, "#ff0000");
+    }
+
+    /// A symbol no font has would show as a striped box.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn every_symbol_has_a_glyph() {
+        let symbols = "›⅓⅔←↑→↓⇧⋮⌃⌘⌥⌨⏎⏳█▍░▣▪▲▶▼★♪⚙⚠⚡✂✉✓✕✨❄⧉🌐🌓🌙🎨🎮🐛👁💡💬💼📁📄📈📊📋📌📝🔄🔅🔆🔌🔎🔒🔗🔥🖱🖼🗑😊🚪🔧💨“”‘’…–—•·×½°";
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), font_definitions());
+        for family in [FontFamily::Proportional, FontFamily::Name(SEMIBOLD.into())] {
+            let id = egui::FontId::new(14.0, family);
+            let missing: String = symbols.chars().filter(|&c| !fonts.has_glyph(&id, c)).collect();
+            assert_eq!(missing, "", "in {:?}", id.family);
+        }
     }
 
     #[test]

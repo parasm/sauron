@@ -1,7 +1,7 @@
 # Sauron — Roadmap
 
-Sauron is a **Rust-native, Windows-only, local-only** keyboard launcher in the spirit of Raycast/Alfred,
-built around a summoned "Eye" (see `DESIGN.md`). Research on the reference product lives in
+Sauron is a **Rust-native, local-only** keyboard launcher in the spirit of Raycast/Alfred, built around a summoned
+"Eye" (see `DESIGN.md`). It started on Windows and also runs on macOS (see `MACOS.md`). Research on the reference product lives in
 `research/raycast-research.md`.
 
 ## Guiding principles
@@ -158,6 +158,17 @@ Exit criteria (open)
 - [x] Settings → Features tab: clipboard, snippets, files, scripts, window gaps and AI options (config sections
       `[clipboard] [snippets] [files] [scripts] [windows] [ai]`), ahead of the backends.
 - [x] Single-instance lock is scoped to the data folder, so sandboxed dev runs never summon the installed copy.
+
+### M8: macOS (2026-12-27)
+- [x] The same app on macOS 13+: `src/platform` is split into shared code, `windows/` and `macos/`; every feature crate
+      runs on both systems; what they share on macOS is in `crates/mac`. Conventions, permissions and gaps: `MACOS.md`.
+- [x] `scripts/package.sh` (Sauron.app + zip) and `scripts/install.sh`; `scripts/check-windows.sh` type-checks the Windows
+      build from a Mac.
+- [ ] Try on the real system once Accessibility is allowed (the tests cover the logic only): pasting, snippet keywords,
+      reading the selection, window layouts, switching desktops, media keys.
+- [ ] Try on Windows: the port moved a lot of code there, and it has only been type-checked.
+- [ ] Try on an Intel Mac, on macOS 13 and 14, and with several displays.
+- [ ] A signing certificate and notarization, so that updates keep their permissions and other Macs open the app.
 
 ### M2: "Palantír": Memory & Text
 - Clipboard history (text, images, files, colours) with `AddClipboardFormatListener`, SQLite store, password-manager
